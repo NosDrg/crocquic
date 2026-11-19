@@ -1,0 +1,2 @@
+Xin chao! Day la file test crocquic.
+Giao thuc truyen: QUIC tren UDP.

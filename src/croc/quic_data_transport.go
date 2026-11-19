@@ -1,0 +1,91 @@
+package croc
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+
+	"github.com/schollz/croc/v11/src/directquic"
+	"github.com/schollz/croc/v11/src/directtransport"
+	log "github.com/schollz/croc/v11/src/logger"
+	"github.com/schollz/croc/v11/src/message"
+)
+
+type quicDataTransport struct {
+	client   *Client
+	config   directquic.Config
+	mu       sync.Mutex
+	listener *directquic.Listener
+}
+
+func newQUICDataTransport(c *Client, ops Options) *quicDataTransport {
+	n := ops.QUICStreams
+	if ops.NoMultiplexing {
+		n = 1
+	}
+	if n == 0 {
+		n = 4
+	}
+	stun := ops.QUICStun
+	if ops.OnlyLocal {
+		stun = ""
+	}
+	return &quicDataTransport{client: c, config: directquic.Config{Streams: n, STUN: stun, BindIP: ops.QUICBindIP}}
+}
+func (q *quicDataTransport) Available() bool { return true }
+func (q *quicDataTransport) Listen(ctx context.Context, key []byte, events directtransport.PathEvent) (directDataListener, error) {
+	l, e := directquic.Listen(ctx, key, q.config)
+	if e != nil {
+		return nil, e
+	}
+	q.mu.Lock()
+	q.listener = l
+	q.mu.Unlock()
+	return quicDataListener{l}, nil
+}
+func (q *quicDataTransport) ValidateOffer(raw string, key []byte) error {
+	_, e := directquic.Parse(raw, key)
+	return e
+}
+func (q *quicDataTransport) Dial(ctx context.Context, raw string, key []byte, events directtransport.PathEvent) (*directDataBundle, error) {
+	b, e := directquic.Dial(ctx, key, raw, q.config, func(answer string) error {
+		return message.Send(q.client.connection(0), key, message.Message{Type: message.TypeQUICAnswer, Message: answer})
+	})
+	if e != nil {
+		return nil, e
+	}
+	return quicBundle(b), nil
+}
+func (q *quicDataTransport) answer(raw string) error {
+	q.mu.Lock()
+	l := q.listener
+	q.mu.Unlock()
+	if l == nil {
+		return directquic.AuthenticationError{Err: errors.New("ICE answer without active listener")}
+	}
+	return l.Answer(raw)
+}
+
+type quicDataListener struct{ *directquic.Listener }
+
+func (l quicDataListener) Accept(ctx context.Context) (*directDataBundle, error) {
+	b, e := l.Listener.Accept(ctx)
+	if e != nil {
+		return nil, e
+	}
+	return quicBundle(b), nil
+}
+func quicBundle(b *directquic.Bundle) *directDataBundle {
+	log.Infof("QUIC data route=direct streams=%d (file bytes bypass relay)", len(b.Connections))
+	return &directDataBundle{connections: b.Connections, cleanup: b.Close, stats: func() directtransport.BundleStats {
+		return directtransport.BundleStats{Path: "direct-quic", StreamCount: len(b.Connections)}
+	}}
+}
+func (c *Client) processQUICAnswer(m message.Message) error {
+	q, ok := c.dataTransport().(*quicDataTransport)
+	if !ok || !c.Options.IsSender || c.Key == nil {
+		return fmt.Errorf("unexpected QUIC ICE answer")
+	}
+	return q.answer(m.Message)
+}

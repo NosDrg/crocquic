@@ -1,0 +1,8 @@
+services:
+  relay:
+    build: .
+    ports:
+      - "9009:9009/udp"
+    environment:
+      CROC_PASS: ${CROC_PASS:-pass123}
+    restart: unless-stopped

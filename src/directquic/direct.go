@@ -1,0 +1,511 @@
+// Package directquic establishes a UDP-only ICE path, then mutually pinned QUIC.
+// Offers and answers must travel on croc's PAKE-authenticated control channel.
+package directquic
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/pion/ice/v4"
+	"github.com/pion/stun/v4"
+	"github.com/pion/transport/v5"
+	"github.com/pion/transport/v5/stdnet"
+	quic "github.com/quic-go/quic-go"
+	"github.com/schollz/croc/v11/src/quictransport"
+	"golang.org/x/crypto/hkdf"
+)
+
+const ALPN = "croc-file-direct/1"
+const maxSignal = 16 * 1024
+
+type Config struct {
+	Network         transport.Net
+	Streams         int
+	STUN            string
+	BindIP          string
+	IncludeLoopback bool
+}
+type Signal struct {
+	Version    int      `json:"v"`
+	ID         string   `json:"id"`
+	Ufrag      string   `json:"u"`
+	Password   string   `json:"p"`
+	Candidates []string `json:"c"`
+	Pin        string   `json:"pin"`
+	Streams    int      `json:"n"`
+}
+type envelope struct {
+	Payload json.RawMessage `json:"payload"`
+	MAC     string          `json:"mac"`
+}
+type AuthenticationError struct{ Err error }
+
+func (e AuthenticationError) Error() string {
+	return "direct QUIC authentication failed: " + e.Err.Error()
+}
+func (e AuthenticationError) Unwrap() error { return e.Err }
+
+type Bundle struct {
+	Connections []net.Conn
+	conn        *quic.Conn
+	agent       *ice.Agent
+	tr          *quic.Transport
+	once        sync.Once
+}
+
+func (b *Bundle) Close() error {
+	b.once.Do(func() {
+		for _, c := range b.Connections {
+			_ = c.Close()
+		}
+		if b.conn != nil {
+			_ = b.conn.CloseWithError(0, "transfer complete")
+		}
+		if b.tr != nil {
+			_ = b.tr.Close()
+		}
+		if b.agent != nil {
+			_ = b.agent.Close()
+		}
+	})
+	return nil
+}
+
+type Listener struct {
+	agent    *ice.Agent
+	cert     tls.Certificate
+	signal   Signal
+	key      []byte
+	offer    string
+	answer   chan Signal
+	once     sync.Once
+	mu       sync.Mutex
+	answered bool
+	closed   bool
+	bundle   *Bundle
+}
+
+func sign(key []byte, s Signal) (string, error) {
+	payload, e := json.Marshal(s)
+	if e != nil {
+		return "", e
+	}
+	mac := hmac.New(sha256.New, signalKey(key))
+	_, _ = mac.Write(payload)
+	b, e := json.Marshal(envelope{Payload: payload, MAC: base64.RawURLEncoding.EncodeToString(mac.Sum(nil))})
+	if len(b) > maxSignal {
+		return "", errors.New("ICE signaling exceeds limit")
+	}
+	return string(b), e
+}
+func signalKey(key []byte) []byte {
+	out := make([]byte, 32)
+	_, _ = io.ReadFull(hkdf.New(sha256.New, key, nil, []byte("croc/quic/ice-signaling/v1")), out)
+	return out
+}
+func Parse(raw string, key []byte) (Signal, error) {
+	var s Signal
+	if len(raw) > maxSignal || len(key) < 16 {
+		return s, AuthenticationError{errors.New("invalid signaling size or key")}
+	}
+	var env envelope
+	if e := json.Unmarshal([]byte(raw), &env); e != nil {
+		return s, AuthenticationError{errors.New("invalid signaling envelope")}
+	}
+	tag, e := base64.RawURLEncoding.DecodeString(env.MAC)
+	mac := hmac.New(sha256.New, signalKey(key))
+	_, _ = mac.Write(env.Payload)
+	if e != nil || !hmac.Equal(tag, mac.Sum(nil)) {
+		return s, AuthenticationError{errors.New("invalid signaling MAC")}
+	}
+	if e = json.Unmarshal(env.Payload, &s); e != nil {
+		return s, e
+	}
+	if s.Version != 1 || len(s.ID) != 32 || len(s.Ufrag) < 4 || len(s.Ufrag) > 256 || len(s.Password) < 22 || len(s.Password) > 256 || s.Streams < 1 || s.Streams > 8 || len(s.Candidates) > 64 {
+		return s, AuthenticationError{errors.New("invalid signaling fields")}
+	}
+	pin, e := hex.DecodeString(s.Pin)
+	if e != nil || len(pin) != 32 {
+		return s, AuthenticationError{errors.New("invalid certificate pin")}
+	}
+	for _, raw := range s.Candidates {
+		if len(raw) > 2048 {
+			return s, errors.New("ICE candidate exceeds limit")
+		}
+		c, e := ice.UnmarshalCandidate(raw)
+		if e != nil {
+			return s, e
+		}
+		if c.NetworkType() != ice.NetworkTypeUDP4 && c.NetworkType() != ice.NetworkTypeUDP6 {
+			return s, errors.New("only UDP ICE candidates are allowed")
+		}
+		ip := net.ParseIP(c.Address())
+		if ip == nil || ip.IsUnspecified() || ip.IsMulticast() || c.Port() < 1 || c.Port() > 65535 {
+			return s, errors.New("invalid candidate endpoint")
+		}
+	}
+	return s, nil
+}
+func identity() (tls.Certificate, string, error) {
+	pub, priv, e := ed25519.GenerateKey(rand.Reader)
+	if e != nil {
+		return tls.Certificate{}, "", e
+	}
+	serial, e := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if e != nil {
+		return tls.Certificate{}, "", e
+	}
+	now := time.Now()
+	tmpl := &x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: "croc ephemeral peer"}, NotBefore: now.Add(-time.Minute), NotAfter: now.Add(2 * time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}}
+	der, e := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	if e != nil {
+		return tls.Certificate{}, "", e
+	}
+	pin := sha256.Sum256(der)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}, hex.EncodeToString(pin[:]), nil
+}
+func pinned(cert tls.Certificate, pin string, server bool) *tls.Config {
+	verify := func(raw [][]byte, _ [][]*x509.Certificate) error {
+		if len(raw) != 1 {
+			return AuthenticationError{errors.New("peer certificate missing")}
+		}
+		sum := sha256.Sum256(raw[0])
+		expected, e := hex.DecodeString(pin)
+		if e != nil || !hmac.Equal(sum[:], expected) {
+			return AuthenticationError{errors.New("certificate pin mismatch")}
+		}
+		leaf, e := x509.ParseCertificate(raw[0])
+		if e != nil {
+			return e
+		}
+		if now := time.Now(); now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
+			return AuthenticationError{errors.New("peer certificate expired")}
+		}
+		return nil
+	}
+	// PKI is replaced only for this ephemeral direct connection by an exact
+	// certificate pin delivered inside the authenticated PAKE control channel.
+	cfg := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, NextProtos: []string{ALPN}, VerifyPeerCertificate: verify}
+	if server {
+		cfg.ClientAuth = tls.RequireAnyClientCert
+	} else {
+		cfg.InsecureSkipVerify = true
+	}
+	return cfg
+}
+func agent(ctx context.Context, c Config) (*ice.Agent, Signal, error) {
+	var urls []*stun.URI
+	if c.STUN != "" {
+		u, e := stun.ParseURI(c.STUN)
+		if e != nil {
+			return nil, Signal{}, e
+		}
+		if u.Scheme != stun.SchemeTypeSTUN || u.Proto != stun.ProtoTypeUDP {
+			return nil, Signal{}, errors.New("STUN must use UDP")
+		}
+		urls = []*stun.URI{u}
+	}
+	timeout := 2 * time.Second
+	cfg := &ice.AgentConfig{Urls: urls, NetworkTypes: []ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}, CandidateTypes: []ice.CandidateType{ice.CandidateTypeHost, ice.CandidateTypeServerReflexive}, IncludeLoopback: c.IncludeLoopback, MulticastDNSMode: ice.MulticastDNSModeDisabled, STUNGatherTimeout: &timeout, DisableActiveTCP: true}
+	if c.Network != nil {
+		cfg.Net = c.Network
+	}
+	if c.BindIP != "" {
+		n, err := newExplicitNet(c.BindIP)
+		if err != nil {
+			return nil, Signal{}, err
+		}
+		cfg.Net = n
+		if net.ParseIP(c.BindIP).IsLoopback() {
+			cfg.IncludeLoopback = true
+		}
+	}
+	if cfg.Net == nil {
+		n, err := stdnet.NewNet()
+		if err != nil {
+			return nil, Signal{}, fmt.Errorf("enumerating UDP interfaces: %w", err)
+		}
+		cfg.Net = n
+	}
+	cfg.Net = &udpOnlyNet{Net: cfg.Net}
+	a, e := ice.NewAgent(cfg)
+	if e != nil {
+		return nil, Signal{}, e
+	}
+	done := make(chan struct{})
+	var once sync.Once
+	if e = a.OnCandidate(func(c ice.Candidate) {
+		if c == nil {
+			once.Do(func() { close(done) })
+		}
+	}); e != nil {
+		_ = a.Close()
+		return nil, Signal{}, e
+	}
+	if e = a.GatherCandidates(); e != nil {
+		_ = a.Close()
+		return nil, Signal{}, e
+	}
+	timer := time.NewTimer(2500 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	case <-ctx.Done():
+		_ = a.Close()
+		return nil, Signal{}, ctx.Err()
+	}
+	u, p, e := a.GetLocalUserCredentials()
+	if e != nil {
+		_ = a.Close()
+		return nil, Signal{}, e
+	}
+	cs, e := a.GetLocalCandidates()
+	if e != nil {
+		_ = a.Close()
+		return nil, Signal{}, e
+	}
+	s := Signal{Version: 1, Ufrag: u, Password: p, Streams: c.Streams}
+	for _, candidate := range cs {
+		if len(s.Candidates) == 64 {
+			break
+		}
+		s.Candidates = append(s.Candidates, candidate.Marshal())
+	}
+	return a, s, nil
+}
+func Listen(ctx context.Context, key []byte, c Config) (*Listener, error) {
+	a, s, e := agent(ctx, c)
+	if e != nil {
+		return nil, e
+	}
+	cert, pin, e := identity()
+	if e != nil {
+		_ = a.Close()
+		return nil, e
+	}
+	id := make([]byte, 16)
+	if _, e = rand.Read(id); e != nil {
+		_ = a.Close()
+		return nil, e
+	}
+	s.ID = hex.EncodeToString(id)
+	s.Pin = pin
+	raw, e := sign(key, s)
+	if e != nil {
+		_ = a.Close()
+		return nil, e
+	}
+	return &Listener{agent: a, cert: cert, signal: s, key: append([]byte(nil), key...), offer: raw, answer: make(chan Signal, 1)}, nil
+}
+func (l *Listener) Offer() string { return l.offer }
+func (l *Listener) Answer(raw string) error {
+	s, e := Parse(raw, l.key)
+	if e != nil {
+		return e
+	}
+	if s.ID != l.signal.ID || s.Streams != l.signal.Streams {
+		return AuthenticationError{errors.New("stale ICE answer")}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return net.ErrClosed
+	}
+	if l.answered {
+		return AuthenticationError{errors.New("duplicate ICE answer")}
+	}
+	l.answered = true
+	l.answer <- s
+	return nil
+}
+func addCandidates(a *ice.Agent, s Signal) error {
+	for _, raw := range s.Candidates {
+		c, e := ice.UnmarshalCandidate(raw)
+		if e != nil {
+			return e
+		}
+		if e = a.AddRemoteCandidate(c); e != nil {
+			return e
+		}
+	}
+	return nil
+}
+func (l *Listener) Accept(ctx context.Context) (*Bundle, error) {
+	setup, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	var answer Signal
+	select {
+	case answer = <-l.answer:
+	case <-setup.Done():
+		return nil, setup.Err()
+	}
+	if e := addCandidates(l.agent, answer); e != nil {
+		return nil, e
+	}
+	ic, e := l.agent.Dial(setup, answer.Ufrag, answer.Password)
+	if e != nil {
+		return nil, e
+	}
+	pc := &packetConn{Conn: ic}
+	tr := &quic.Transport{Conn: pc}
+	ln, e := tr.Listen(pinned(l.cert, answer.Pin, true), quictransport.Options())
+	if e != nil {
+		_ = tr.Close()
+		return nil, e
+	}
+	defer ln.Close()
+	qc, e := ln.Accept(setup)
+	if e != nil {
+		_ = tr.Close()
+		return nil, classify(e)
+	}
+	b := &Bundle{conn: qc, agent: l.agent, tr: tr, Connections: make([]net.Conn, l.signal.Streams)}
+	for range l.signal.Streams {
+		s, e := qc.AcceptStream(setup)
+		if e != nil {
+			_ = b.Close()
+			return nil, e
+		}
+		_ = s.SetReadDeadline(time.Now().Add(5 * time.Second))
+		var idx [2]byte
+		if _, e = io.ReadFull(s, idx[:]); e != nil {
+			_ = b.Close()
+			return nil, e
+		}
+		i := int(binary.BigEndian.Uint16(idx[:]))
+		if i >= len(b.Connections) || b.Connections[i] != nil {
+			_ = b.Close()
+			return nil, AuthenticationError{errors.New("invalid direct stream index")}
+		}
+		_ = s.SetReadDeadline(time.Time{})
+		b.Connections[i] = quictransport.Wrap(s, qc)
+	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		_ = b.Close()
+		return nil, net.ErrClosed
+	}
+	l.bundle = b
+	l.mu.Unlock()
+	return b, nil
+}
+func (l *Listener) Close() error {
+	l.once.Do(func() {
+		l.mu.Lock()
+		l.closed = true
+		b := l.bundle
+		l.mu.Unlock()
+		if b != nil {
+			_ = b.Close()
+		} else {
+			_ = l.agent.Close()
+		}
+	})
+	return nil
+}
+func Dial(ctx context.Context, key []byte, raw string, c Config, sendAnswer func(string) error) (*Bundle, error) {
+	offer, e := Parse(raw, key)
+	if e != nil {
+		return nil, e
+	}
+	c.Streams = offer.Streams
+	a, answer, e := agent(ctx, c)
+	if e != nil {
+		return nil, e
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = a.Close()
+		}
+	}()
+	cert, pin, e := identity()
+	if e != nil {
+		return nil, e
+	}
+	answer.ID = offer.ID
+	answer.Pin = pin
+	encoded, e := sign(key, answer)
+	if e != nil {
+		return nil, e
+	}
+	if e = addCandidates(a, offer); e != nil {
+		return nil, e
+	}
+	if e = sendAnswer(encoded); e != nil {
+		return nil, e
+	}
+	setup, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	ic, e := a.Accept(setup, offer.Ufrag, offer.Password)
+	if e != nil {
+		return nil, e
+	}
+	pc := &packetConn{Conn: ic}
+	tr := &quic.Transport{Conn: pc}
+	qc, e := tr.Dial(setup, ic.RemoteAddr(), pinned(cert, offer.Pin, false), quictransport.Options())
+	if e != nil {
+		_ = tr.Close()
+		return nil, classify(e)
+	}
+	b := &Bundle{conn: qc, agent: a, tr: tr}
+	for i := 0; i < offer.Streams; i++ {
+		s, e := qc.OpenStreamSync(setup)
+		if e != nil {
+			_ = b.Close()
+			return nil, e
+		}
+		var idx [2]byte
+		binary.BigEndian.PutUint16(idx[:], uint16(i))
+		if _, e = s.Write(idx[:]); e != nil {
+			_ = b.Close()
+			return nil, e
+		}
+		b.Connections = append(b.Connections, quictransport.Wrap(s, qc))
+	}
+	ok = true
+	return b, nil
+}
+func classify(e error) error {
+	var te *quic.TransportError
+	if errors.As(e, &te) && te.ErrorCode >= 0x100 && te.ErrorCode <= 0x1ff {
+		return AuthenticationError{e}
+	}
+	return e
+}
+
+// ICE.Conn reads exactly one application datagram. ICE owns raw-socket reads.
+type packetConn struct{ *ice.Conn }
+
+func (p *packetConn) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, e := p.Conn.Read(b)
+	return n, p.RemoteAddr(), e
+}
+func (p *packetConn) WriteTo(b []byte, a net.Addr) (int, error) {
+	if a.String() != p.RemoteAddr().String() {
+		return 0, fmt.Errorf("unselected ICE peer")
+	}
+	return p.Conn.Write(b)
+}
+
+// Keep the packet abstraction explicit; no stream framing is added below QUIC.
+var _ net.PacketConn = (*packetConn)(nil)

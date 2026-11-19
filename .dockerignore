@@ -1,0 +1,12 @@
+.git
+.github
+bin
+packages
+dist
+artifacts
+crocquic
+crocquic.exe
+*.msi
+*.validation.json
+**/__pycache__
+**/*.pyc

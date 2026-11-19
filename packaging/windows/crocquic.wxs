@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="36BF82BC-25AA-48D8-BC12-B21825E58BC3"
+           Name="crocquic 11.6.5-quic.3" Language="1033" Version="11.6.503"
+           Manufacturer="crocquic project"
+           UpgradeCode="B508EC9E-A125-4B5E-84A7-6FB24F90E7D1">
+    <Package InstallerVersion="500" Compressed="yes"
+             InstallScope="perUser"
+             Description="crocquic command-line file transfer over QUIC"
+             Comments="Installs for the current user and adds crocquic to the user PATH." />
+    <Media Id="1" Cabinet="crocquic.cab" EmbedCab="yes" />
+    <MajorUpgrade DowngradeErrorMessage="A newer crocquic version is already installed." />
+    <InstallExecuteSequence>
+      <RemoveExistingProducts After="InstallInitialize" />
+    </InstallExecuteSequence>
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPCOMMENTS" Value="QUIC-only file transfer. Reopen your terminal after installation." />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="UserPrograms" Name="Programs">
+          <Directory Id="INSTALLDIR" Name="crocquic">
+            <Component Id="CrocquicCommand" Guid="21E1121F-6F83-45C0-8CC7-3CF42B04EA01" Win64="yes">
+              <File Id="CrocquicExe" Source="crocquic.exe" Name="crocquic.exe" />
+              <RegistryValue Root="HKCU" Key="Software\crocquic\Installer"
+                             Name="InstallDir" Type="string" Value="[INSTALLDIR]" KeyPath="yes" />
+              <RemoveFolder Id="RemoveInstallDir" On="uninstall" />
+            </Component>
+            <Component Id="CrocquicUserPath" Guid="EB91DBB3-5A5C-432B-9858-CF1A261F4383" Win64="yes">
+              <RegistryValue Root="HKCU" Key="Software\crocquic\Installer"
+                             Name="PathOwner" Type="string" Value="[INSTALLDIR]" KeyPath="yes" />
+              <Environment Id="CrocquicPath" Name="PATH" Value="[INSTALLDIR]"
+                           Action="set" Part="last" System="no" Permanent="no" />
+            </Component>
+            <Component Id="CrocquicDocs" Guid="C8C665DA-BD46-5F37-8C4C-D0DEAA96AE8E" Win64="yes">
+              <RegistryValue Root="HKCU" Key="Software\crocquic\Installer"
+                             Name="DocsInstalled" Type="integer" Value="1" KeyPath="yes" />
+              <File Id="CrocquicStartHere" Source="START_HERE_VI.md" Name="START_HERE_VI.md" />
+              <File Id="CrocquicLicense" Source="LICENSE" Name="LICENSE" />
+              <File Id="CrocquicNotices" Source="THIRD_PARTY_NOTICES.md" Name="THIRD_PARTY_NOTICES.md" />
+              <File Id="CrocquicThirdPartyLicenses" Source="THIRD_PARTY_LICENSES.txt" Name="THIRD_PARTY_LICENSES.txt" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="CrocquicFeature" Title="crocquic" Level="1">
+      <ComponentRef Id="CrocquicCommand" />
+      <ComponentRef Id="CrocquicUserPath" />
+      <ComponentRef Id="CrocquicDocs" />
+    </Feature>
+  </Product>
+</Wix>
