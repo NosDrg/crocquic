@@ -2,9 +2,13 @@ package croc
 
 import (
 	"context"
+	"encoding/csv"
 	"errors"
+	"github.com/schollz/croc/v11/src/benchmetrics"
 	"github.com/schollz/croc/v11/src/testutil"
 	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -156,6 +160,7 @@ func TestLocalRelayStartupWorkerFailureClosesGroup(t *testing.T) {
 	fail := make(chan struct{})
 	cancelled := make(chan struct{})
 	var calls atomic.Int32
+	c.stop.customRun = true
 	c.stop.run = func(ctx context.Context, _ string, listener net.Listener, _ string, _ ...string) error {
 		first := calls.Add(1) == 1
 		started <- listener
@@ -215,5 +220,104 @@ func waitForLocalRelayPortsReleased(t *testing.T, ports []string) {
 			}
 			time.Sleep(time.Millisecond)
 		}
+	}
+}
+
+func TestLocalOneHopDirectTransferAvoidsLoopbackRelayDuplication(t *testing.T) {
+	csvPath := filepath.Join(t.TempDir(), "local_bench.csv")
+	t.Setenv("CROC_BENCH_CSV", csvPath)
+
+	tempFile, cleanup := createTestFile(t, 256*1024)
+	defer cleanup()
+	receiveDir := t.TempDir()
+	t.Chdir(receiveDir)
+
+	localPorts := freeConsecutiveTestPorts(t, 3)
+	localAddress := net.JoinHostPort("127.0.0.1", localPorts[0])
+	secret := "local-onehop-secret-9182"
+
+	sender, err := newTestClient(Options{
+		IsSender:      true,
+		SharedSecret:  secret,
+		RelayAddress:  localAddress,
+		RelayPorts:    append([]string(nil), localPorts...),
+		RelayPassword: "pass123",
+		NoPrompt:      true,
+		DisableLocal:  false,
+		OnlyLocal:     true,
+		Curve:         "p256",
+		Overwrite:     true,
+		NoCompress:    true,
+		QUICStreams:   2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver, err := newTestClient(Options{
+		IsSender:      false,
+		SharedSecret:  secret,
+		RelayAddress:  localAddress,
+		IP:            localAddress,
+		RelayPassword: "pass123",
+		NoPrompt:      true,
+		DisableLocal:  false,
+		OnlyLocal:     true,
+		Curve:         "p256",
+		Overwrite:     true,
+		NoCompress:    true,
+		QUICStreams:   2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	filesInfo, emptyFolders, totalNumberFolders, err := GetFilesInfo([]string{tempFile}, false, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	results := make(chan error, 2)
+	go func() {
+		results <- sender.Send(filesInfo, emptyFolders, totalNumberFolders)
+	}()
+	waitForRelayPorts(t, localPorts)
+	go func() {
+		results <- receiver.Receive()
+	}()
+	waitForTransferResults(t, results, 2, 15*time.Second, sender, receiver)
+
+	got, err := os.ReadFile(filepath.Join(receiveDir, filepath.Base(tempFile)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(tempFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("received file size = %d, want %d", len(got), len(want))
+	}
+
+	// Verify benchmetrics recorded mode=local and did not triple-count stream_bytes.
+	f, err := os.Open(csvPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	rows, err := csv.NewReader(f).ReadAll()
+	if err != nil || len(rows) < 2 {
+		t.Fatalf("unexpected CSV rows: %v, err=%v", rows, err)
+	}
+	for _, row := range rows[1:] {
+		if row[2] != "local" {
+			t.Fatalf("expected mode=local for --local transfer, got %q (row=%v)", row[2], row)
+		}
+	}
+	streamTotal := benchmetrics.Global.StreamTxBytes.Load() + benchmetrics.Global.StreamRxBytes.Load()
+	// With both sender and receiver running in the same test process, each chunk
+	// is written once by sender and read once by receiver (2x raw bytes in-process,
+	// i.e. 1x per endpoint rather than 4x with an embedded relay).
+	if streamTotal > uint64(256*1024*3) {
+		t.Fatalf("stream bytes indicates embedded relay duplication: %d", streamTotal)
 	}
 }

@@ -21,6 +21,7 @@ type stop struct {
 	doneOnce   sync.Once
 	stopChan   chan struct{} //peerdiscovery
 	run        func(ctx context.Context, debugLevel string, listener net.Listener, password string, banner ...string) error
+	customRun  bool
 	hash       func(fname string, algorithm string, showProgress ...bool) (hash256 []byte, err error)
 	gui        bool
 }

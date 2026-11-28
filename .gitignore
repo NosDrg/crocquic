@@ -59,3 +59,5 @@ artifacts/
 **/__pycache__/
 
 received/*
+*.csv
+$null

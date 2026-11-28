@@ -21,6 +21,13 @@ func listenDatagram(ctx context.Context, a *net.UDPAddr) (net.PacketConn, error)
 	} else if a.IP != nil && !a.IP.IsUnspecified() {
 		p, err = net.ListenUDP("udp6", a)
 	} else {
+		if a.Port > 0 {
+			probe, probeErr := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: a.Port})
+			if probeErr != nil {
+				return nil, probeErr
+			}
+			_ = probe.Close()
+		}
 		lc := net.ListenConfig{Control: enableDualStack}
 		p, err = lc.ListenPacket(ctx, "udp6", net.JoinHostPort("::", strconv.Itoa(a.Port)))
 		if err != nil {

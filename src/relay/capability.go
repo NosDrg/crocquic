@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -75,6 +76,31 @@ func (s *RelayCapabilitySet) registerPort() {
 	if s != nil {
 		s.registered.Add(1)
 	}
+}
+
+// RegisterPort marks one logical relay port as sharing this capability set.
+func (s *RelayCapabilitySet) RegisterPort() {
+	s.registerPort()
+}
+
+// IssueForConn issues a fast-admission capability token bound to conn and parent room.
+func (s *RelayCapabilitySet) IssueForConn(conn net.Conn, parent string) (string, error) {
+	return s.issue(capabilitySource(conn), parent)
+}
+
+// VerifyFastAdmission decodes and validates a fast-admission request on conn.
+func VerifyFastAdmission(s *RelayCapabilitySet, conn net.Conn, payload []byte) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	request, ok := decodeFastAdmissionRequest(payload)
+	if !ok {
+		return "", false
+	}
+	if err := s.verifyAndUse(capabilitySource(conn), request.Room, request.Token); err != nil {
+		return "", false
+	}
+	return request.Room, true
 }
 
 func (s *RelayCapabilitySet) canIssue() bool {

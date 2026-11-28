@@ -270,10 +270,14 @@ type Client struct {
 	externalIPReady            chan struct{}
 	externalIPReadyOnce        sync.Once
 	transferStarted            atomic.Bool
-	// localRelayPort is the control port of the ephemeral local relay started by
+	// localRelayPort is the control port of the ephemeral local listener started by
 	// setupLocalRelay(). It is captured before any goroutines that might
 	// overwrite c.Options.RelayPorts are launched.
-	localRelayPort string
+	localRelayPort     string
+	localControlBanner string
+	localControlIn     chan localPeerAdmission
+	localDataIn        []chan localPeerAdmission
+	localCapabilities  *relay.RelayCapabilitySet
 
 	barMu              sync.RWMutex
 	bar                *progressbar.ProgressBar
@@ -1474,63 +1478,27 @@ func (c *Client) broadcastOnLocalNetwork(useipv6 bool) {
 }
 
 func (c *Client) transferOverLocalRelay(errchan chan<- error) {
-	timer := time.NewTimer(500 * time.Millisecond)
-	select {
-	case <-timer.C:
-	case <-c.stop.ctx.Done():
-		timer.Stop()
-		errchan <- c.stop.ctx.Err()
-		return
-	}
-	log.Debug("establishing connection")
 	if !c.Options.OnlyLocal {
 		c.rememberReconnectRelayAddress(c.Options.RelayAddress)
 		c.rememberReconnectRelayAddress(c.Options.RelayAddress6)
 	}
 	localControlAddress := "127.0.0.1:" + c.localRelayPort
-	var banner string
-	conn, banner, _, _, err := relay.ConnectToRelayControlContext(c.stop.ctx, localControlAddress, c.Options.RelayPassword, c.Options.RoomName)
-	log.Debugf("banner: %s", banner)
+	conn, err := c.acceptDirectLocalControl(c.stop.ctx, c.Options.RoomName)
 	if err != nil {
-		err = fmt.Errorf("could not connect to 127.0.0.1:%s: %w", c.localRelayPort, err)
-		log.Debug(err)
 		if c.Options.OnlyLocal || c.stop.ctx.Err() != nil {
 			errchan <- err
 		}
-		// Otherwise this is not fatal because the external relay is still racing.
 		return
 	}
 	stopClose := context.AfterFunc(c.stop.ctx, conn.Close)
 	defer stopClose()
 	defer conn.Close()
-	log.Debugf("local connection established: %+v", conn)
-	for {
-		if err := c.ctxErr(); err != nil {
-			errchan <- err
-			return
-		}
-		data, receiveErr := conn.Receive()
-		if receiveErr != nil {
-			if ctxErr := c.stop.ctx.Err(); ctxErr != nil {
-				errchan <- ctxErr
-			} else if c.Options.OnlyLocal {
-				errchan <- receiveErr
-			}
-			return
-		}
-		if bytes.Equal(data, handshakeRequest) {
-			break
-		} else if bytes.Equal(data, []byte{1}) {
-			log.Trace("got ping")
-		} else {
-			log.Debugf("received unexpected handshake payload (%d bytes)", len(data))
-		}
-	}
+	log.Debugf("direct local connection established: %+v", conn)
 	c.setRelayControlRoute(localControlAddress, "", true)
 	c.setConnection(0, conn)
 	log.Debug("exchanged header message")
-	c.Options.RelayPorts = strings.Split(banner, ",")
-	if c.Options.NoMultiplexing {
+	c.Options.RelayPorts = strings.Split(c.localControlBanner, ",")
+	if c.Options.NoMultiplexing && len(c.Options.RelayPorts) > 0 {
 		log.Debug("no multiplexing")
 		c.Options.RelayPorts = []string{c.Options.RelayPorts[0]}
 	}
@@ -1742,6 +1710,24 @@ func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
 	}
 	if room == "" {
 		return transferDisconnectError{err: fmt.Errorf("missing reconnect room")}
+	}
+	if c.Options.IsSender && c.localControlIn != nil {
+		localAddr := normalizeRelayAddress("127.0.0.1:" + c.localRelayPort)
+		if c.relayControlRouteIsPeerToPeer(localAddr) {
+			acceptCtx, cancel := context.WithTimeout(c.stop.ctx, reconnectCandidateHandshakeTimeout)
+			conn, err := c.acceptDirectLocalControl(acceptCtx, room)
+			cancel()
+			if err == nil {
+				c.setRelayControlRoute(localAddr, "", true)
+				c.setConnection(0, conn)
+				c.Options.RoomName = room
+				c.Options.RelayPorts = strings.Split(c.localControlBanner, ",")
+				if c.Options.NoMultiplexing && len(c.Options.RelayPorts) > 0 {
+					c.Options.RelayPorts = []string{c.Options.RelayPorts[0]}
+				}
+				return nil
+			}
+		}
 	}
 	candidates := c.reconnectRelayCandidates()
 	if len(candidates) == 0 {
@@ -2938,15 +2924,23 @@ func (c *Client) activateRelayDataChannels(attempt *transferAttemptState) (err e
 		log.Infof("QUIC committed data route=relay streams=%d", len(indices))
 	}
 	c.selectedDataTransport.Store(selectedTransportRelay)
-	benchmetrics.SetMode("relay")
+	relayControlAddress, _ := c.currentRelayControlRoute()
+	if c.Options.OnlyLocal || c.relayControlRouteIsPeerToPeer(relayControlAddress) {
+		benchmetrics.SetMode("local")
+	} else {
+		benchmetrics.SetMode("relay")
+	}
 	benchmetrics.MarkHandshakeDone()
 	attempt.finishDirectSetup()
 	return c.finishDataTransportActivation()
 }
 
 func (c *Client) openRelayDataChannels(attempt *transferAttemptState, indices []int, startReceive bool) (err error) {
-	var wg sync.WaitGroup
 	relayControlAddress, relayCapability := c.currentRelayControlRoute()
+	if c.Options.IsSender && c.localControlIn != nil && c.relayControlRouteIsPeerToPeer(relayControlAddress) {
+		return c.acceptDirectLocalDataChannels(attempt, indices)
+	}
+	var wg sync.WaitGroup
 	if relayControlAddress == "" {
 		relayControlAddress = c.Options.RelayAddress
 	}
