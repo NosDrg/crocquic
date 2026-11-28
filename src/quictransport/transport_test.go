@@ -4,9 +4,13 @@ import (
 	"context"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/quic-go/quic-go/qlog"
+	"github.com/schollz/croc/v11/src/benchmetrics"
 )
 
 func TestRelayMultiplexAndStreamOwnership(t *testing.T) {
@@ -82,4 +86,58 @@ func TestLabCertificateDoesNotOverwrite(t *testing.T) {
 	if e := CreateLabCertificates(dir, "localhost"); e == nil {
 		t.Fatal("overwrote lab CA")
 	}
+}
+
+func TestQUICConfigTracerAndFlowControlWindows(t *testing.T) {
+	t.Setenv("CROC_BENCH_CSV", filepath.Join(t.TempDir(), "bench.csv"))
+	benchmetrics.Reset("relay", 4)
+
+	cfg := Options()
+	if cfg.InitialStreamReceiveWindow != DefaultInitialStreamReceiveWindow {
+		t.Fatalf("InitialStreamReceiveWindow = %d, want %d", cfg.InitialStreamReceiveWindow, DefaultInitialStreamReceiveWindow)
+	}
+	if cfg.MaxStreamReceiveWindow != DefaultMaxStreamReceiveWindow {
+		t.Fatalf("MaxStreamReceiveWindow = %d, want %d", cfg.MaxStreamReceiveWindow, DefaultMaxStreamReceiveWindow)
+	}
+	if cfg.InitialConnectionReceiveWindow != DefaultInitialConnectionReceiveWindow {
+		t.Fatalf("InitialConnectionReceiveWindow = %d, want %d", cfg.InitialConnectionReceiveWindow, DefaultInitialConnectionReceiveWindow)
+	}
+	if cfg.MaxConnectionReceiveWindow != DefaultMaxConnectionReceiveWindow {
+		t.Fatalf("MaxConnectionReceiveWindow = %d, want %d", cfg.MaxConnectionReceiveWindow, DefaultMaxConnectionReceiveWindow)
+	}
+	if cfg.MaxIdleTimeout < 60*time.Second || cfg.KeepAlivePeriod <= 0 {
+		t.Fatalf("unexpected idle/keepalive timeouts: maxIdle=%s keepAlive=%s", cfg.MaxIdleTimeout, cfg.KeepAlivePeriod)
+	}
+	if cfg.Tracer == nil {
+		t.Fatal("expected quic.Config.Tracer to be wired")
+	}
+
+	trace := cfg.Tracer(context.Background(), true, qlog.ConnectionID{})
+	if trace == nil {
+		t.Fatal("expected non-nil qlogwriter.Trace when CROC_BENCH_CSV is set")
+	}
+	rec := trace.AddProducer()
+	rec.RecordEvent(qlog.MetricsUpdated{
+		SmoothedRTT:      45 * time.Millisecond,
+		LatestRTT:        50 * time.Millisecond,
+		CongestionWindow: 524288,
+	})
+	rec.RecordEvent(qlog.PacketLost{
+		IsMTUProbePacket: false,
+	})
+	rec.RecordEvent(qlog.PacketLost{
+		IsMTUProbePacket: true,
+	})
+	_ = rec.Close()
+
+	if got := benchmetrics.Global.LastRTTUs.Load(); got != 45000 {
+		t.Fatalf("LastRTTUs = %d, want 45000", got)
+	}
+	if got := benchmetrics.Global.MaxCWND.Load(); got != 524288 {
+		t.Fatalf("MaxCWND = %d, want 524288", got)
+	}
+	if got := benchmetrics.Global.LostPackets.Load(); got != 1 {
+		t.Fatalf("LostPackets = %d, want 1", got)
+	}
+	_ = os.Unsetenv("CROC_BENCH_CSV")
 }

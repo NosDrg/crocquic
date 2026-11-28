@@ -1010,3 +1010,38 @@ func TestDualStackRelayBridgesIPv4AndIPv6(t *testing.T) {
 	}
 	assert.Equal(t, want, got)
 }
+
+func TestRoomReconnectGracePeriodAllowsPeerReattach(t *testing.T) {
+	_, address, stopServer := startConfiguredTestServer(t,
+		WithRoomReconnectGracePeriod(2*time.Second),
+	)
+	defer stopServer()
+
+	first, _, _, err := ConnectToRelay(address, "pass123", "grace-room")
+	require.NoError(t, err)
+	defer first.Close()
+
+	second, _, _, err := ConnectToRelay(address, "pass123", "grace-room")
+	require.NoError(t, err)
+
+	// Simulate transient drop of second peer
+	second.Close()
+	time.Sleep(50 * time.Millisecond)
+
+	// Re-attach within grace period
+	reattached, _, _, err := ConnectToRelay(address, "pass123", "grace-room")
+	require.NoError(t, err)
+	defer reattached.Close()
+
+	want := []byte("resumed over reattached room")
+	require.NoError(t, first.Send(want))
+	for {
+		got, receiveErr := reattached.Receive()
+		require.NoError(t, receiveErr)
+		if bytes.Equal(got, []byte{1}) {
+			continue
+		}
+		assert.Equal(t, want, got)
+		break
+	}
+}

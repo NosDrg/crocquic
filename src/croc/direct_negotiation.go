@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/schollz/croc/v11/src/benchmetrics"
 	"github.com/schollz/croc/v11/src/bundle"
 	"github.com/schollz/croc/v11/src/comm"
 	"github.com/schollz/croc/v11/src/directquic"
@@ -382,6 +383,8 @@ func (c *Client) installDirectBundle(bundle *directDataBundle, cleanup func(), a
 		log.Infof("QUIC committed data route=direct streams=%d", len(bundle.connections))
 	}
 	c.selectedDataTransport.Store(selectedTransportDirect)
+	benchmetrics.SetMode("direct")
+	benchmetrics.MarkHandshakeDone()
 	c.replaceDataConnections(bundle.connections)
 	c.direct.bundleMu.Lock()
 	c.direct.bundle = bundle

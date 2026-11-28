@@ -28,6 +28,7 @@ import (
 	"github.com/pion/transport/v5"
 	"github.com/pion/transport/v5/stdnet"
 	quic "github.com/quic-go/quic-go"
+	"github.com/schollz/croc/v11/src/benchmetrics"
 	"github.com/schollz/croc/v11/src/quictransport"
 	"golang.org/x/crypto/hkdf"
 )
@@ -364,8 +365,10 @@ func (l *Listener) Accept(ctx context.Context) (*Bundle, error) {
 	if e != nil {
 		return nil, e
 	}
-	pc := &packetConn{Conn: ic}
+
+	pc := benchmetrics.WrapPacketConn(&packetConn{Conn: ic})
 	tr := &quic.Transport{Conn: pc}
+
 	ln, e := tr.Listen(pinned(l.cert, answer.Pin, true), quictransport.Options())
 	if e != nil {
 		_ = tr.Close()
@@ -460,8 +463,10 @@ func Dial(ctx context.Context, key []byte, raw string, c Config, sendAnswer func
 	if e != nil {
 		return nil, e
 	}
-	pc := &packetConn{Conn: ic}
+
+	pc := benchmetrics.WrapPacketConn(&packetConn{Conn: ic})
 	tr := &quic.Transport{Conn: pc}
+
 	qc, e := tr.Dial(setup, ic.RemoteAddr(), pinned(cert, offer.Pin, false), quictransport.Options())
 	if e != nil {
 		_ = tr.Close()

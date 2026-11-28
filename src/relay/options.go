@@ -164,6 +164,18 @@ func WithRoomTTL(ttl time.Duration) serverOptsFunc {
 	}
 }
 
+// WithRoomReconnectGracePeriod configures the grace period during which a relay
+// room remains available for peer re-attachment after a transient disconnect.
+func WithRoomReconnectGracePeriod(grace time.Duration) serverOptsFunc {
+	return func(s *server) error {
+		if grace < 0 {
+			return fmt.Errorf("room reconnect grace period must not be negative")
+		}
+		s.roomReconnectGracePeriod = grace
+		return nil
+	}
+}
+
 func containsSlice(s []string, e string) bool {
 	return slices.Contains(s, e)
 }

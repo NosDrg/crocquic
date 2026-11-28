@@ -19,9 +19,20 @@ import (
 
 	quic "github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/qlog"
+	"github.com/quic-go/quic-go/qlogwriter"
+	"github.com/schollz/croc/v11/src/benchmetrics"
 )
 
-const ALPN = "crocquic-file/2"
+const (
+	ALPN = "crocquic-file/2"
+
+	// Flow-control windows tuned for high-RTT (~250ms) cross-continent links
+	// while remaining memory-safe on a 500MB–1GB RAM relay VM.
+	DefaultInitialStreamReceiveWindow     = 2 * 1024 * 1024  // 2 MiB
+	DefaultMaxStreamReceiveWindow         = 8 * 1024 * 1024  // 8 MiB
+	DefaultInitialConnectionReceiveWindow = 4 * 1024 * 1024  // 4 MiB
+	DefaultMaxConnectionReceiveWindow     = 16 * 1024 * 1024 // 16 MiB
+)
 
 type Config struct{ CAFile, CertFile, KeyFile, ServerName string }
 type poolEntry struct {
@@ -51,7 +62,73 @@ var global struct {
 }
 
 func Options() *quic.Config {
-	return &quic.Config{Tracer: qlog.DefaultConnectionTracer, HandshakeIdleTimeout: 5 * time.Second, MaxIdleTimeout: 60 * time.Second, KeepAlivePeriod: 15 * time.Second, MaxIncomingStreams: 64, MaxIncomingUniStreams: 0}
+	return &quic.Config{
+		Tracer:                         connectionTracer,
+		HandshakeIdleTimeout:           10 * time.Second,
+		MaxIdleTimeout:                 90 * time.Second,
+		KeepAlivePeriod:                15 * time.Second,
+		InitialStreamReceiveWindow:     DefaultInitialStreamReceiveWindow,
+		MaxStreamReceiveWindow:         DefaultMaxStreamReceiveWindow,
+		InitialConnectionReceiveWindow: DefaultInitialConnectionReceiveWindow,
+		MaxConnectionReceiveWindow:     DefaultMaxConnectionReceiveWindow,
+		MaxIncomingStreams:             64,
+		MaxIncomingUniStreams:          0,
+	}
+}
+
+// connectionTracer attaches a lightweight telemetry recorder for benchmetrics
+// while preserving qlog file output when QLOGDIR is set.
+func connectionTracer(ctx context.Context, isClient bool, connID quic.ConnectionID) qlogwriter.Trace {
+	base := qlog.DefaultConnectionTracer(ctx, isClient, connID)
+	if base == nil && os.Getenv("CROC_BENCH_CSV") == "" {
+		return nil
+	}
+	return &benchTrace{base: base}
+}
+
+type benchTrace struct {
+	base qlogwriter.Trace
+}
+
+func (t *benchTrace) AddProducer() qlogwriter.Recorder {
+	var baseRec qlogwriter.Recorder
+	if t.base != nil {
+		baseRec = t.base.AddProducer()
+	}
+	return &benchRecorder{base: baseRec}
+}
+
+type benchRecorder struct {
+	base qlogwriter.Recorder
+}
+
+func (r *benchRecorder) RecordEvent(ev qlogwriter.Event) {
+	switch e := ev.(type) {
+	case qlog.MetricsUpdated:
+		benchmetrics.RecordMetrics(e.SmoothedRTT, e.LatestRTT, e.CongestionWindow)
+	case *qlog.MetricsUpdated:
+		if e != nil {
+			benchmetrics.RecordMetrics(e.SmoothedRTT, e.LatestRTT, e.CongestionWindow)
+		}
+	case qlog.PacketLost:
+		if !e.IsMTUProbePacket {
+			benchmetrics.AddLostPacket()
+		}
+	case *qlog.PacketLost:
+		if e != nil && !e.IsMTUProbePacket {
+			benchmetrics.AddLostPacket()
+		}
+	}
+	if r.base != nil {
+		r.base.RecordEvent(ev)
+	}
+}
+
+func (r *benchRecorder) Close() error {
+	if r.base != nil {
+		return r.base.Close()
+	}
+	return nil
 }
 
 func New(ctx context.Context, c Config) (*Manager, error) {
@@ -318,10 +395,14 @@ func (m *Manager) accept() {
 	}
 }
 func (m *Manager) serve(conn *quic.Conn) {
-	defer conn.CloseWithError(0, "session ended")
 	for {
 		stream, e := conn.AcceptStream(m.ctx)
 		if e != nil {
+			// Avoid sending an application error 0x0 close frame when the peer
+			// connection is already closing or interrupted.
+			if conn.Context().Err() == nil && m.ctx.Err() != nil {
+				_ = conn.CloseWithError(0, "relay shutting down")
+			}
 			return
 		}
 		go m.route(conn, stream)
@@ -456,8 +537,28 @@ type StreamConn struct {
 }
 
 func Wrap(s *quic.Stream, c *quic.Conn) *StreamConn { return &StreamConn{s: s, c: c} }
-func (c *StreamConn) Read(b []byte) (int, error)    { return c.s.Read(b) }
-func (c *StreamConn) Write(b []byte) (int, error)   { return c.s.Write(b) }
+func (c *StreamConn) Read(b []byte) (int, error) {
+	n, err := c.s.Read(b)
+	if n > 0 {
+		// Count application-layer bytes read from the QUIC stream.
+		benchmetrics.Global.StreamRxBytes.Add(uint64(n))
+		if benchmetrics.Global.Role == "relay" {
+			benchmetrics.MarkFirstByte()
+		}
+	}
+	return n, err
+}
+func (c *StreamConn) Write(b []byte) (int, error) {
+	n, err := c.s.Write(b)
+	if n > 0 {
+		// Count application-layer bytes written to the QUIC stream.
+		benchmetrics.Global.StreamTxBytes.Add(uint64(n))
+		if benchmetrics.Global.Role == "relay" {
+			benchmetrics.MarkFirstByte()
+		}
+	}
+	return n, err
+}
 func (c *StreamConn) Close() error {
 	var err error
 	c.once.Do(func() {

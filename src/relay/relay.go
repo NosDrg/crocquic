@@ -16,6 +16,7 @@ import (
 	log "github.com/schollz/croc/v11/src/logger"
 	"github.com/schollz/pake/v3"
 
+	"github.com/schollz/croc/v11/src/benchmetrics"
 	"github.com/schollz/croc/v11/src/comm"
 	"github.com/schollz/croc/v11/src/crypt"
 	"github.com/schollz/croc/v11/src/message"
@@ -41,6 +42,7 @@ type server struct {
 	maxRoomsOpen                  int
 	roomCleanupInterval           time.Duration
 	roomTTL                       time.Duration
+	roomReconnectGracePeriod      time.Duration
 	sourceJoinLimit               int
 	roomJoinLimit                 int
 	joinLimitWindow               time.Duration
@@ -53,10 +55,14 @@ type server struct {
 }
 
 type roomInfo struct {
-	first  *comm.Comm
-	second *comm.Comm
-	opened time.Time
-	full   bool
+	first      *comm.Comm
+	second     *comm.Comm
+	opened     time.Time
+	full       bool
+	graceTimer *time.Timer
+	graceUntil time.Time
+	reattachCh chan *comm.Comm
+	stopRead   func()
 }
 
 type roomMap struct {
@@ -67,6 +73,7 @@ type roomMap struct {
 type roomAdmission struct {
 	created           bool
 	full              bool
+	reattached        bool
 	otherConnection   *comm.Comm
 	evicted           bool
 	evictedRoom       string
@@ -100,6 +107,7 @@ func newDefaultServer() *server {
 	s.maxRoomsOpen = DEFAULT_MAX_ROOMS_OPEN
 	s.roomCleanupInterval = DEFAULT_ROOM_CLEANUP_INTERVAL
 	s.roomTTL = DEFAULT_ROOM_TTL
+	s.roomReconnectGracePeriod = DEFAULT_ROOM_RECONNECT_GRACE_PERIOD
 	s.sourceJoinLimit = DEFAULT_SOURCE_JOIN_LIMIT
 	s.roomJoinLimit = DEFAULT_ROOM_JOIN_LIMIT
 	s.joinLimitWindow = DEFAULT_JOIN_LIMIT_WINDOW
@@ -122,10 +130,28 @@ func (s *server) admitToRoom(room string, c *comm.Comm) roomAdmission {
 		if roomData.full {
 			return roomAdmission{full: true}
 		}
+		if roomData.graceTimer != nil {
+			roomData.graceTimer.Stop()
+			roomData.graceTimer = nil
+			roomData.graceUntil = time.Time{}
+		}
+		reattached := false
+		if roomData.reattachCh != nil {
+			if roomData.stopRead != nil {
+				roomData.stopRead()
+				roomData.stopRead = nil
+			}
+			select {
+			case roomData.reattachCh <- c:
+				reattached = true
+			default:
+			}
+			roomData.reattachCh = nil
+		}
 		roomData.second = c
 		roomData.full = true
 		s.rooms.rooms[room] = roomData
-		return roomAdmission{otherConnection: roomData.first}
+		return roomAdmission{otherConnection: roomData.first, reattached: reattached}
 	}
 
 	waitingRooms := 0
@@ -622,26 +648,127 @@ func (s *server) clientCommunication(c *comm.Comm, handshake handshakeResult) (r
 		s.deleteRoom(room)
 		return
 	}
+	benchmetrics.MarkHandshakeDone()
 	if s.roomPaired != nil {
 		s.roomPaired()
 	}
+	if admission.reattached {
+		log.Debugf("peer re-attached to room during grace period")
+		return
+	}
 
 	// Both peers have completed relay admission; staple their connections.
-	var wg sync.WaitGroup
-	wg.Add(1)
-
-	// start piping
-	go func(com1, com2 *comm.Comm, wg *sync.WaitGroup) {
+	// If one peer experiences a transient disconnect, hold the room in a short
+	// grace period before tearing down the room entry so a reconnecting peer can
+	// re-attach, while closing the stale stream half so a peer that rotates to
+	// a new reconnect room detects EOF immediately.
+	com1 := otherConnection
+	com2 := c
+	for {
 		log.Debug("starting pipes")
-		pipeWithProtocol(com1.Connection(), com2.Connection(), s.roomProtocol)
-		wg.Done()
+		res := pipeWithProtocol(com1.Connection(), com2.Connection(), s.roomProtocol)
 		log.Debug("done piping")
-	}(otherConnection, c, &wg)
-	wg.Wait()
+
+		grace := min(s.roomReconnectGracePeriod, s.roomTTL)
+		if grace <= 0 || s.stop.ctx.Err() != nil {
+			break
+		}
+		var surviving, disconnected *comm.Comm
+		var waitSurvivingRead func()
+		if res.firstClosed == 1 && res.err2 == nil {
+			disconnected = com1
+			surviving = com2
+			waitSurvivingRead = res.wait2
+		} else if res.firstClosed == 2 && res.err1 == nil {
+			disconnected = com2
+			surviving = com1
+			waitSurvivingRead = res.wait1
+		}
+		if surviving == nil {
+			break
+		}
+		stopSurvivingRead := func() {
+			if waitSurvivingRead != nil {
+				_ = surviving.Connection().SetReadDeadline(time.Now())
+				waitSurvivingRead()
+				_ = surviving.Connection().SetReadDeadline(time.Time{})
+			}
+		}
+		reattachCh := s.enterRoomGracePeriod(room, surviving, disconnected, grace, stopSurvivingRead)
+		if reattachCh == nil {
+			stopSurvivingRead()
+			break
+		}
+		timer := time.NewTimer(grace)
+		var nextPeer *comm.Comm
+		select {
+		case nextPeer = <-reattachCh:
+			timer.Stop()
+		case <-timer.C:
+			stopSurvivingRead()
+		case <-s.stop.ctx.Done():
+			timer.Stop()
+			stopSurvivingRead()
+		}
+		if nextPeer == nil {
+			break
+		}
+		com1 = surviving
+		com2 = nextPeer
+	}
 
 	// delete room
 	s.deleteRoom(room)
+	if s.banner != "" {
+		benchmetrics.FlushRelaySession()
+	}
 	return
+}
+
+func (s *server) enterRoomGracePeriod(room string, surviving, disconnected *comm.Comm, grace time.Duration, stopRead func()) <-chan *comm.Comm {
+	if disconnected != nil {
+		disconnected.Close()
+	}
+	s.rooms.Lock()
+	defer s.rooms.Unlock()
+	roomData, ok := s.rooms.rooms[room]
+	if !ok {
+		return nil
+	}
+	if roomData.graceTimer != nil {
+		roomData.graceTimer.Stop()
+	}
+	reattachCh := make(chan *comm.Comm, 1)
+	roomData.first = surviving
+	roomData.second = nil
+	roomData.full = false
+	roomData.reattachCh = reattachCh
+	roomData.stopRead = stopRead
+	roomData.graceUntil = time.Now().Add(grace)
+	roomData.graceTimer = time.AfterFunc(grace, func() {
+		s.expireRoomGracePeriod(room, reattachCh)
+	})
+	s.rooms.rooms[room] = roomData
+	return reattachCh
+}
+
+func (s *server) expireRoomGracePeriod(room string, reattachCh chan *comm.Comm) {
+	s.rooms.Lock()
+	roomData, ok := s.rooms.rooms[room]
+	if !ok || roomData.full || roomData.reattachCh != reattachCh {
+		s.rooms.Unlock()
+		return
+	}
+	first := roomData.first
+	second := roomData.second
+	delete(s.rooms.rooms, room)
+	s.rooms.Unlock()
+	if first != nil {
+		first.Close()
+	}
+	if second != nil {
+		second.Close()
+	}
 }
 
 func (s *server) deleteRoom(room string) {
@@ -652,6 +779,9 @@ func (s *server) deleteRoom(room string) {
 		return
 	}
 	log.Debug("deleting room")
+	if roomData.graceTimer != nil {
+		roomData.graceTimer.Stop()
+	}
 	if roomData.first != nil {
 		roomData.first.Close()
 	}
@@ -756,10 +886,25 @@ func copyWithProtocolObservation(dst, src net.Conn, onFrame func([]byte)) error 
 	return err
 }
 
-func pipeWithProtocol(conn1 net.Conn, conn2 net.Conn, callback func(RoomProtocol)) {
-	copyDone := make(chan error, 2)
+type pipeResult struct {
+	firstClosed int
+	err1        error
+	err2        error
+	wait1       func()
+	wait2       func()
+}
+
+func pipeWithProtocol(conn1 net.Conn, conn2 net.Conn, callback func(RoomProtocol)) pipeResult {
+	type copyOutcome struct {
+		from int
+		err  error
+	}
+	copyDone := make(chan copyOutcome, 2)
+	done1 := make(chan struct{})
+	done2 := make(chan struct{})
 	var reportOnce sync.Once
-	copyDirection := func(dst, src net.Conn) {
+	copyDirection := func(from int, done chan struct{}, dst, src net.Conn) {
+		defer close(done)
 		var err error
 		if callback == nil {
 			_, err = io.Copy(dst, src)
@@ -771,13 +916,25 @@ func pipeWithProtocol(conn1 net.Conn, conn2 net.Conn, callback func(RoomProtocol
 				}
 			})
 		}
-		copyDone <- err
+		copyDone <- copyOutcome{from: from, err: err}
 	}
-	go copyDirection(conn2, conn1)
-	go copyDirection(conn1, conn2)
-	if err := <-copyDone; err != nil && !errors.Is(err, net.ErrClosed) {
-		log.Debugf("relay pipe closed: %v", err)
+	go copyDirection(1, done1, conn2, conn1)
+	go copyDirection(2, done2, conn1, conn2)
+	first := <-copyDone
+	if first.err != nil && !errors.Is(first.err, net.ErrClosed) {
+		log.Debugf("relay pipe closed: %v", first.err)
 	}
+	res := pipeResult{
+		firstClosed: first.from,
+		wait1:       func() { <-done1 },
+		wait2:       func() { <-done2 },
+	}
+	if first.from == 1 {
+		res.err1 = first.err
+	} else {
+		res.err2 = first.err
+	}
+	return res
 }
 
 func PingServer(address string) (err error) {

@@ -9,12 +9,15 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	flags "github.com/schollz/croc/v11/internal/cli"
+	"github.com/schollz/croc/v11/src/benchmetrics"
 	"github.com/schollz/croc/v11/src/codephrase"
 	"github.com/schollz/croc/v11/src/comm"
 	"github.com/schollz/croc/v11/src/croc"
@@ -485,8 +488,12 @@ func relay(c *flags.Context) error {
 	if err := m.Bind(net.JoinHostPort(c.String("host"), ports[0])); err != nil {
 		return err
 	}
+	benchmetrics.ResetRelay(len(ports) - 1)
+	defer benchmetrics.FlushRelaySession()
 	fmt.Fprintf(os.Stderr, "crocquic %s relay listening on UDP %s (TLS key generated automatically)\n", Version, m.LocalAddr())
-	ctx, cancel := context.WithCancel(c.Context)
+	sigCtx, stopSignals := signal.NotifyContext(c.Context, syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+	ctx, cancel := context.WithCancel(sigCtx)
 	defer cancel()
 	capabilities, err := relayproto.NewRelayCapabilitySet(len(ports) - 1)
 	if err != nil {

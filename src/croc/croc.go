@@ -33,6 +33,7 @@ import (
 	"github.com/schollz/progressbar/v3"
 	"golang.org/x/time/rate"
 
+	"github.com/schollz/croc/v11/src/benchmetrics"
 	"github.com/schollz/croc/v11/src/bundle"
 	"github.com/schollz/croc/v11/src/codephrase"
 	"github.com/schollz/croc/v11/src/comm"
@@ -75,7 +76,7 @@ func decryptLocalProbePayload(key, ciphertext []byte) ([]byte, error) {
 const (
 	ReconnectVersion                   = 1
 	maxReconnectAttempts               = 10
-	reconnectCandidateHandshakeTimeout = 2 * time.Second
+	reconnectCandidateHandshakeTimeout = 10 * time.Second
 	maxDecompressedChunkSize           = models.STREAM_BUFFER_SIZE/2 + 8
 )
 
@@ -575,6 +576,9 @@ func (a *transferAttemptState) report(err error) {
 		default:
 		}
 		if a.control != nil {
+			if isTransferDisconnectError(err) {
+				_ = a.control.Send([]byte("disconnect"))
+			}
 			a.control.Close()
 		}
 	})
@@ -723,7 +727,7 @@ func (c *Client) canRetryTransfer(err error, attempt int) bool {
 	if c.peerReconnectVersion < ReconnectVersion || c.reconnectVersion < ReconnectVersion {
 		return false
 	}
-	if c.nextReconnectRoom == "" {
+	if c.nextReconnectRoom == "" && c.Options.RoomName == "" {
 		return false
 	}
 	if ctxErr := c.ctxErr(); ctxErr != nil {
@@ -735,6 +739,7 @@ func (c *Client) canRetryTransfer(err error, attempt int) bool {
 func (c *Client) closeAttempt() {
 	for _, conn := range c.connectionsSnapshot() {
 		if conn != nil {
+			_ = conn.Send([]byte("disconnect"))
 			conn.Close()
 		}
 	}
@@ -759,10 +764,11 @@ func (c *Client) closeAttempt() {
 
 func (c *Client) resetForReconnectAttempt(attempt int) error {
 	log.Debugf("resetting transfer state for reconnect attempt %d", attempt)
-	if c.nextReconnectRoom == "" {
+	if c.nextReconnectRoom != "" {
+		c.Options.RoomName = c.nextReconnectRoom
+	} else if c.Options.RoomName == "" {
 		return transferDisconnectError{err: fmt.Errorf("missing reconnect room")}
 	}
-	c.Options.RoomName = c.nextReconnectRoom
 	c.resetLifecycle()
 	c.Key = nil
 	c.dataAEAD = nil
@@ -1732,6 +1738,9 @@ func (c *Client) lookupLocalIPs() ([]string, error) {
 func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
 	room := c.nextReconnectRoom
 	if room == "" {
+		room = c.Options.RoomName
+	}
+	if room == "" {
 		return transferDisconnectError{err: fmt.Errorf("missing reconnect room")}
 	}
 	candidates := c.reconnectRelayCandidates()
@@ -1793,6 +1802,8 @@ func (c *Client) receiverReconnectRelayAttempt(attempt int) error {
 // Send will send the specified file
 func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, totalNumberFolders int) (err error) {
 	defer func() { err = c.redactError(err) }()
+	benchmetrics.Reset(string(c.Options.Transport), c.Options.QUICStreams)
+	defer benchmetrics.FlushCSV("sender")
 	go c.stop.done()
 	defer c.stop.Cancel()
 	defer c.closeDirectBundle()
@@ -2010,6 +2021,8 @@ func (c *Client) discoverReceivePeers() (discoveries []peerdiscovery.Discovered)
 // Receive will receive a file
 func (c *Client) Receive() (err error) {
 	defer func() { err = c.redactError(err) }()
+	benchmetrics.Reset(string(c.Options.Transport), c.Options.QUICStreams)
+	defer benchmetrics.FlushCSV("receiver")
 	go c.stop.done()
 	defer c.stop.Cancel()
 	defer c.closeDirectBundle()
@@ -2391,6 +2404,10 @@ controlLoop:
 		if bytes.Equal(data, []byte{1}) {
 			log.Trace("got ping")
 			continue
+		}
+		if bytes.Equal(data, []byte("disconnect")) {
+			err = transferDisconnectError{err: io.EOF}
+			break
 		}
 		done, err = c.processMessage(data, attempt)
 		if err != nil {
@@ -2921,6 +2938,8 @@ func (c *Client) activateRelayDataChannels(attempt *transferAttemptState) (err e
 		log.Infof("QUIC committed data route=relay streams=%d", len(indices))
 	}
 	c.selectedDataTransport.Store(selectedTransportRelay)
+	benchmetrics.SetMode("relay")
+	benchmetrics.MarkHandshakeDone()
 	attempt.finishDirectSetup()
 	return c.finishDataTransportActivation()
 }
@@ -3690,6 +3709,12 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 			log.Trace("got ping")
 			continue
 		}
+		if bytes.Equal(data, []byte("disconnect")) {
+			if c.ctxErr() == nil && c.activeTransferStarted() {
+				attempt.report(transferDisconnectError{err: io.EOF})
+			}
+			return
+		}
 
 		if c.dataAEAD == nil {
 			attempt.report(fmt.Errorf("data cipher is not initialized"))
@@ -3701,6 +3726,7 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 			return
 		}
 		c.markStartup("first-decrypted-data-byte")
+		benchmetrics.MarkFirstByte()
 		if unit := attempt.bundles.receive.Load(); unit != nil {
 			if unit.compressed {
 				data, err = compress.DecompressTo(decompressedBuffer, data, maxDecompressedChunkSize)
@@ -3772,6 +3798,7 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 			attempt.report(err)
 			return
 		}
+		benchmetrics.Global.RawFileRxBytes.Add(uint64(len(data[8:])))
 
 		c.receiveMutex.Lock()
 		if c.CurrentFileIsClosed || c.CurrentFile != receiveFile {
@@ -3921,12 +3948,14 @@ func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *req
 				return
 			}
 			encryptedBuffer = dataToSend
+			benchmetrics.MarkFirstByte()
 			if err = dataConn.Send(dataToSend); err != nil {
 				if c.ctxErr() == nil {
 					attempt.report(transferDisconnectError{err: err})
 				}
 				return
 			}
+			benchmetrics.Global.RawFileTxBytes.Add(uint64(n))
 			if queue.progress != nil {
 				queue.progress(readingPos, n)
 			} else {
