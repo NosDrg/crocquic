@@ -153,7 +153,10 @@ func ClassifyTransferRoute(isDirectP2P bool, peerAddr string, ifaceName string) 
 		return "local-vpn", "note: using VPN/Tailscale local route (use --no-local to force relay or --iface to pin LAN)"
 	}
 	if addr.Unmap().Is4() {
-		return "local-lan-ipv4", ""
+		if utils.IsRFC1918IPv4(addr) || addr.Unmap().IsLoopback() || addr.Unmap().IsLinkLocalUnicast() {
+			return "local-lan-ipv4", ""
+		}
+		return "direct-wan", ""
 	}
 	return "local-lan-ipv6", ""
 }

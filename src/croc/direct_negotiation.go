@@ -586,6 +586,8 @@ func (c *Client) selectRelayAfterDirectFailure(stage string, setupErr error, tok
 	if !c.directFallbackAllowed() {
 		return directErr
 	}
+	reason := directquic.ClassifyPunchFailure(directErr)
+	log.Infof("note: direct P2P punch failed (%s), falling back to relay", reason)
 	log.Debugf("Direct QUIC setup failed; falling back to QUIC relay: %v", directErr)
 	c.cancelDirectPreparation()
 	attempt.closeDirectPending()
@@ -667,6 +669,8 @@ func (c *Client) finishDirectReceiverFailure(setupErr error, tokenValue string, 
 		return directErr
 	}
 	attempt.cancelDirectSetup()
+	reason := directquic.ClassifyPunchFailure(directErr)
+	log.Infof("note: direct P2P punch failed (%s), falling back to relay", reason)
 	log.Debugf("Direct setup failed; requesting QUIC relay fallback: %v", directErr)
 	if err := attempt.sendDirectStatus(c.connection(0), c.Key, directStatusFallback); err != nil {
 		return c.directError("relay fallback request", err, tokenValue)

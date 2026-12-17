@@ -8,6 +8,7 @@ import (
 
 	"github.com/schollz/croc/v11/src/bundle"
 	"github.com/schollz/croc/v11/src/comm"
+	"github.com/schollz/croc/v11/src/directquic"
 	"github.com/schollz/croc/v11/src/message"
 )
 
@@ -33,20 +34,21 @@ var defaultFileInfoManifestLimits = fileInfoManifestLimits{
 }
 
 type fileInfoManifestHeader struct {
-	BundleLimits       *bundle.Limits `json:"bl,omitempty"`
-	FileCount          int            `json:"fc"`
-	EmptyFolderCount   int            `json:"ec"`
-	TotalNumberFolders int            `json:"tf"`
-	MachineID          string         `json:"mi"`
-	ExternalIP         string         `json:"ip,omitempty"`
-	Ask                bool           `json:"a"`
-	SendingText        bool           `json:"st"`
-	NoCompress         bool           `json:"nc"`
-	HashAlgorithm      string         `json:"ha"`
-	ReconnectVersion   int            `json:"rv"`
-	NextReconnectRoom  string         `json:"nr,omitempty"`
-	Features           []string       `json:"f,omitempty"`
-	P2PChannelBinding  string         `json:"pb,omitempty"`
+	BundleLimits       *bundle.Limits         `json:"bl,omitempty"`
+	FileCount          int                    `json:"fc"`
+	EmptyFolderCount   int                    `json:"ec"`
+	TotalNumberFolders int                    `json:"tf"`
+	MachineID          string                 `json:"mi"`
+	ExternalIP         string                 `json:"ip,omitempty"`
+	Ask                bool                   `json:"a"`
+	SendingText        bool                   `json:"st"`
+	NoCompress         bool                   `json:"nc"`
+	HashAlgorithm      string                 `json:"ha"`
+	ReconnectVersion   int                    `json:"rv"`
+	NextReconnectRoom  string                 `json:"nr,omitempty"`
+	Features           []string               `json:"f,omitempty"`
+	P2PChannelBinding  string                 `json:"pb,omitempty"`
+	DirectCandidates   []directquic.Candidate `json:"dc,omitempty"`
 }
 
 type fileInfoManifestBatch struct {
@@ -78,6 +80,7 @@ func fileInfoManifestHeaderFromSenderInfo(info SenderInfo) fileInfoManifestHeade
 		NextReconnectRoom:  info.NextReconnectRoom,
 		Features:           info.Features,
 		P2PChannelBinding:  info.P2PChannelBinding,
+		DirectCandidates:   info.DirectCandidates,
 		BundleLimits:       info.BundleLimits,
 	}
 }
@@ -97,6 +100,7 @@ func (h fileInfoManifestHeader) senderInfo(files, emptyFolders []FileInfo) Sende
 		NextReconnectRoom:      h.NextReconnectRoom,
 		Features:               h.Features,
 		P2PChannelBinding:      h.P2PChannelBinding,
+		DirectCandidates:       h.DirectCandidates,
 		BundleLimits:           h.BundleLimits,
 	}
 }

@@ -39,6 +39,7 @@ import (
 	"github.com/schollz/croc/v11/src/comm"
 	"github.com/schollz/croc/v11/src/compress"
 	"github.com/schollz/croc/v11/src/crypt"
+	"github.com/schollz/croc/v11/src/directquic"
 	"github.com/schollz/croc/v11/src/directtransport"
 	"github.com/schollz/croc/v11/src/message"
 	"github.com/schollz/croc/v11/src/models"
@@ -242,6 +243,7 @@ type Client struct {
 	conn                        []*comm.Comm
 	p2pSingleEncryptActive      atomic.Bool
 	peerP2PSingleEncryptOffered bool
+	peerDirectCandidates        []directquic.Candidate
 	baseRoomName                string
 	pakePassphrase              string
 	pakeInitiator               []byte
@@ -366,8 +368,9 @@ type RemoteFileRequest struct {
 	MachineID                 string
 	ExternalIP                string `json:",omitempty"`
 	ReconnectVersion          int
-	Features                  []string `json:",omitempty"`
-	P2PChannelBinding         string   `json:",omitempty"`
+	Features                  []string               `json:",omitempty"`
+	P2PChannelBinding         string                 `json:",omitempty"`
+	DirectCandidates          []directquic.Candidate `json:",omitempty"`
 }
 
 // SenderInfo lists the files to be transferred
@@ -384,8 +387,9 @@ type SenderInfo struct {
 	HashAlgorithm          string
 	ReconnectVersion       int
 	NextReconnectRoom      string
-	Features               []string `json:",omitempty"`
-	P2PChannelBinding      string   `json:",omitempty"`
+	Features               []string               `json:",omitempty"`
+	P2PChannelBinding      string                 `json:",omitempty"`
+	DirectCandidates       []directquic.Candidate `json:",omitempty"`
 }
 
 const (
@@ -2581,6 +2585,7 @@ func (c *Client) processSenderInfo(senderInfo SenderInfo) (done bool, err error)
 	c.Options.NoCompress = senderInfo.NoCompress
 	c.peerPerFileCompression = supportsFeature(senderInfo.Features, perFileCompressionFeature)
 	c.evaluateSenderP2PSingleEncryptOffer(senderInfo)
+	c.recordPeerDirectCandidates(senderInfo.DirectCandidates)
 	c.Options.HashAlgorithm, err = receiveHashAlgorithm(senderInfo.HashAlgorithm, c.peerProgressiveHash)
 	if err != nil {
 		return true, err
@@ -3183,6 +3188,7 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
 		c.peerReconnectVersion = remoteFile.ReconnectVersion
 		c.peerPerFileCompression = supportsFeature(remoteFile.Features, perFileCompressionFeature)
 		c.activateSenderP2PSingleEncrypt(remoteFile)
+		c.recordPeerDirectCandidates(remoteFile.DirectCandidates)
 		if c.peerInlineMetadata {
 			c.ExternalIPConnected = preferredPeerIP(c.ExternalIPConnected, remoteFile.ExternalIP)
 		}
@@ -3292,6 +3298,7 @@ func (c *Client) updateIfSenderChannelSecured() (err error) {
 			NextReconnectRoom:      nextReconnectRoom,
 			Features:               senderFeatures,
 			P2PChannelBinding:      p2pBinding,
+			DirectCandidates:       c.gatherDirectCandidates(),
 			BundleLimits:           c.senderBundleLimits(),
 		})
 		if err != nil {
@@ -3419,6 +3426,7 @@ func (c *Client) recipientGetFileReady(finished bool) (err error) {
 		ReconnectVersion:          c.reconnectVersion,
 		Features:                  recvFeatures,
 		P2PChannelBinding:         p2pBinding,
+		DirectCandidates:          c.gatherDirectCandidates(),
 	})
 	c.CurrentFileChunkCount = utils.ChunkRangesCount(
 		c.CurrentFileChunkRanges,

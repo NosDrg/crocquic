@@ -33,24 +33,79 @@ import (
 	"golang.org/x/crypto/hkdf"
 )
 
-const ALPN = "croc-file-direct/1"
-const maxSignal = 16 * 1024
+const (
+	ALPN      = "croc-file-direct/1"
+	maxSignal = 16 * 1024
+
+	// DefaultPunchTimeout bounds the direct ICE connectivity-check and QUIC
+	// handshake window so symmetric NAT or firewalled paths fall back to relay
+	// quickly without stalling transfers.
+	DefaultPunchTimeout = 3 * time.Second
+
+	PunchReasonTimeoutSymmetricNAT = "timeout/symmetric-nat"
+	PunchReasonUnreachable         = "unreachable"
+	PunchReasonPeerUnsupported     = "peer-unsupported"
+)
+
+// PunchError wraps a direct P2P hole-punching failure with a concise
+// classification reason for diagnostics and automatic relay fallback.
+type PunchError struct {
+	Reason string
+	Err    error
+}
+
+func (e PunchError) Error() string {
+	return fmt.Sprintf("direct P2P punch failed (%s): %v", e.Reason, e.Err)
+}
+
+func (e PunchError) Unwrap() error { return e.Err }
+
+// ClassifyPunchFailure returns a concise diagnostic reason for a direct punch
+// failure ("timeout/symmetric-nat", "unreachable", or "peer-unsupported").
+func ClassifyPunchFailure(err error) string {
+	if err == nil {
+		return ""
+	}
+	var pe PunchError
+	if errors.As(err, &pe) && pe.Reason != "" {
+		return pe.Reason
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return PunchReasonTimeoutSymmetricNAT
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return PunchReasonTimeoutSymmetricNAT
+	}
+	return PunchReasonUnreachable
+}
 
 type Config struct {
-	Network         transport.Net
-	Streams         int
-	STUN            string
-	BindIP          string
-	IncludeLoopback bool
+	Network            transport.Net
+	Streams            int
+	STUN               string
+	BindIP             string
+	IncludeLoopback    bool
+	PunchTimeout       time.Duration
+	ObservedCandidates []Candidate
 }
+
+func (c Config) effectivePunchTimeout() time.Duration {
+	if c.PunchTimeout > 0 {
+		return c.PunchTimeout
+	}
+	return DefaultPunchTimeout
+}
+
 type Signal struct {
-	Version    int      `json:"v"`
-	ID         string   `json:"id"`
-	Ufrag      string   `json:"u"`
-	Password   string   `json:"p"`
-	Candidates []string `json:"c"`
-	Pin        string   `json:"pin"`
-	Streams    int      `json:"n"`
+	Version            int         `json:"v"`
+	ID                 string      `json:"id"`
+	Ufrag              string      `json:"u"`
+	Password           string      `json:"p"`
+	Candidates         []string    `json:"c"`
+	ObservedCandidates []Candidate `json:"oc,omitempty"`
+	Pin                string      `json:"pin"`
+	Streams            int         `json:"n"`
 }
 type envelope struct {
 	Payload json.RawMessage `json:"payload"`
@@ -90,17 +145,18 @@ func (b *Bundle) Close() error {
 }
 
 type Listener struct {
-	agent    *ice.Agent
-	cert     tls.Certificate
-	signal   Signal
-	key      []byte
-	offer    string
-	answer   chan Signal
-	once     sync.Once
-	mu       sync.Mutex
-	answered bool
-	closed   bool
-	bundle   *Bundle
+	agent        *ice.Agent
+	cert         tls.Certificate
+	signal       Signal
+	key          []byte
+	offer        string
+	answer       chan Signal
+	punchTimeout time.Duration
+	once         sync.Once
+	mu           sync.Mutex
+	answered     bool
+	closed       bool
+	bundle       *Bundle
 }
 
 func sign(key []byte, s Signal) (string, error) {
@@ -160,6 +216,11 @@ func Parse(raw string, key []byte) (Signal, error) {
 		ip := net.ParseIP(c.Address())
 		if ip == nil || ip.IsUnspecified() || ip.IsMulticast() || c.Port() < 1 || c.Port() > 65535 {
 			return s, errors.New("invalid candidate endpoint")
+		}
+	}
+	if len(s.ObservedCandidates) > 0 {
+		if err := ValidateCandidates(s.ObservedCandidates); err != nil {
+			return s, err
 		}
 	}
 	return s, nil
@@ -290,6 +351,11 @@ func agent(ctx context.Context, c Config) (*ice.Agent, Signal, error) {
 		}
 		s.Candidates = append(s.Candidates, candidate.Marshal())
 	}
+	if len(c.ObservedCandidates) > 0 {
+		if err := ValidateCandidates(c.ObservedCandidates); err == nil {
+			s.ObservedCandidates = append([]Candidate(nil), c.ObservedCandidates...)
+		}
+	}
 	return a, s, nil
 }
 func Listen(ctx context.Context, key []byte, c Config) (*Listener, error) {
@@ -314,7 +380,7 @@ func Listen(ctx context.Context, key []byte, c Config) (*Listener, error) {
 		_ = a.Close()
 		return nil, e
 	}
-	return &Listener{agent: a, cert: cert, signal: s, key: append([]byte(nil), key...), offer: raw, answer: make(chan Signal, 1)}, nil
+	return &Listener{agent: a, cert: cert, signal: s, key: append([]byte(nil), key...), offer: raw, answer: make(chan Signal, 1), punchTimeout: c.effectivePunchTimeout()}, nil
 }
 func (l *Listener) Offer() string { return l.offer }
 func (l *Listener) Answer(raw string) error {
@@ -338,32 +404,89 @@ func (l *Listener) Answer(raw string) error {
 	return nil
 }
 func addCandidates(a *ice.Agent, s Signal) error {
+	seen := make(map[string]struct{}, len(s.Candidates)+len(s.ObservedCandidates))
 	for _, raw := range s.Candidates {
 		c, e := ice.UnmarshalCandidate(raw)
 		if e != nil {
 			return e
 		}
+		seen[net.JoinHostPort(c.Address(), fmt.Sprintf("%d", c.Port()))] = struct{}{}
 		if e = a.AddRemoteCandidate(c); e != nil {
 			return e
+		}
+	}
+	for _, oc := range s.ObservedCandidates {
+		if _, dup := seen[oc.Addr]; dup {
+			continue
+		}
+		host, portStr, err := net.SplitHostPort(oc.Addr)
+		if err != nil {
+			continue
+		}
+		var port int
+		if _, err := fmt.Sscanf(portStr, "%d", &port); err != nil || port < 1 || port > 65535 {
+			continue
+		}
+		var cand ice.Candidate
+		var candErr error
+		switch oc.Type {
+		case CandidateHost:
+			cand, candErr = ice.NewCandidateHost(&ice.CandidateHostConfig{
+				Network:   "udp",
+				Address:   host,
+				Port:      port,
+				Component: 1,
+				Priority:  uint32(max(oc.Priority, 1)),
+			})
+		case CandidateSrflx:
+			relAddr := "0.0.0.0"
+			if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+				relAddr = "::"
+			}
+			cand, candErr = ice.NewCandidateServerReflexive(&ice.CandidateServerReflexiveConfig{
+				Network:   "udp",
+				Address:   host,
+				Port:      port,
+				Component: 1,
+				Priority:  uint32(max(oc.Priority, 1)),
+				RelAddr:   relAddr,
+				RelPort:   0,
+			})
+		default:
+			continue
+		}
+		if candErr != nil || cand == nil {
+			continue
+		}
+		seen[oc.Addr] = struct{}{}
+		if err := a.AddRemoteCandidate(cand); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 func (l *Listener) Accept(ctx context.Context) (*Bundle, error) {
-	setup, cancel := context.WithTimeout(ctx, 8*time.Second)
+	timeout := l.punchTimeout
+	if timeout <= 0 {
+		timeout = DefaultPunchTimeout
+	}
+	setup, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var answer Signal
 	select {
 	case answer = <-l.answer:
 	case <-setup.Done():
-		return nil, setup.Err()
+		return nil, PunchError{Reason: ClassifyPunchFailure(setup.Err()), Err: setup.Err()}
 	}
 	if e := addCandidates(l.agent, answer); e != nil {
 		return nil, e
 	}
 	ic, e := l.agent.Dial(setup, answer.Ufrag, answer.Password)
 	if e != nil {
-		return nil, e
+		if setupErr := setup.Err(); setupErr != nil {
+			e = fmt.Errorf("%w: %w", setupErr, e)
+		}
+		return nil, PunchError{Reason: ClassifyPunchFailure(e), Err: e}
 	}
 
 	pc := benchmetrics.WrapPacketConn(&packetConn{Conn: ic})
@@ -372,12 +495,14 @@ func (l *Listener) Accept(ctx context.Context) (*Bundle, error) {
 	ln, e := tr.Listen(pinned(l.cert, answer.Pin, true), quictransport.Options())
 	if e != nil {
 		_ = tr.Close()
-		return nil, e
+		_ = ic.Close()
+		return nil, PunchError{Reason: ClassifyPunchFailure(e), Err: e}
 	}
 	defer ln.Close()
 	qc, e := ln.Accept(setup)
 	if e != nil {
 		_ = tr.Close()
+		_ = ic.Close()
 		return nil, classify(e)
 	}
 	b := &Bundle{conn: qc, agent: l.agent, tr: tr, Connections: make([]net.Conn, l.signal.Streams)}
@@ -457,11 +582,14 @@ func Dial(ctx context.Context, key []byte, raw string, c Config, sendAnswer func
 	if e = sendAnswer(encoded); e != nil {
 		return nil, e
 	}
-	setup, cancel := context.WithTimeout(ctx, 8*time.Second)
+	setup, cancel := context.WithTimeout(ctx, c.effectivePunchTimeout())
 	defer cancel()
 	ic, e := a.Accept(setup, offer.Ufrag, offer.Password)
 	if e != nil {
-		return nil, e
+		if setupErr := setup.Err(); setupErr != nil {
+			e = fmt.Errorf("%w: %w", setupErr, e)
+		}
+		return nil, PunchError{Reason: ClassifyPunchFailure(e), Err: e}
 	}
 
 	pc := benchmetrics.WrapPacketConn(&packetConn{Conn: ic})
@@ -470,6 +598,7 @@ func Dial(ctx context.Context, key []byte, raw string, c Config, sendAnswer func
 	qc, e := tr.Dial(setup, ic.RemoteAddr(), pinned(cert, offer.Pin, false), quictransport.Options())
 	if e != nil {
 		_ = tr.Close()
+		_ = ic.Close()
 		return nil, classify(e)
 	}
 	b := &Bundle{conn: qc, agent: a, tr: tr}

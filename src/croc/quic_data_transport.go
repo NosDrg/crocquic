@@ -38,11 +38,33 @@ func newQUICDataTransport(c *Client, ops Options) *quicDataTransport {
 			bindIP = ips[0]
 		}
 	}
-	return &quicDataTransport{client: c, config: directquic.Config{Streams: n, STUN: stun, BindIP: bindIP}}
+	return &quicDataTransport{client: c, config: directquic.Config{
+		Streams:      n,
+		STUN:         stun,
+		BindIP:       bindIP,
+		PunchTimeout: directquic.DefaultPunchTimeout,
+	}}
 }
 func (q *quicDataTransport) Available() bool { return true }
+func (q *quicDataTransport) configWithCandidates() directquic.Config {
+	cfg := q.config
+	if q.client != nil {
+		cands := q.client.gatherDirectCandidates()
+		if q.client.Options.DisableLocal {
+			var wanOnly []directquic.Candidate
+			for _, cand := range cands {
+				if cand.Type == directquic.CandidateSrflx {
+					wanOnly = append(wanOnly, cand)
+				}
+			}
+			cands = wanOnly
+		}
+		cfg.ObservedCandidates = cands
+	}
+	return cfg
+}
 func (q *quicDataTransport) Listen(ctx context.Context, key []byte, events directtransport.PathEvent) (directDataListener, error) {
-	l, e := directquic.Listen(ctx, key, q.config)
+	l, e := directquic.Listen(ctx, key, q.configWithCandidates())
 	if e != nil {
 		return nil, e
 	}
@@ -56,7 +78,7 @@ func (q *quicDataTransport) ValidateOffer(raw string, key []byte) error {
 	return e
 }
 func (q *quicDataTransport) Dial(ctx context.Context, raw string, key []byte, events directtransport.PathEvent) (*directDataBundle, error) {
-	b, e := directquic.Dial(ctx, key, raw, q.config, func(answer string) error {
+	b, e := directquic.Dial(ctx, key, raw, q.configWithCandidates(), func(answer string) error {
 		return message.Send(q.client.connection(0), key, message.Message{Type: message.TypeQUICAnswer, Message: answer})
 	})
 	if e != nil {

@@ -1,9 +1,11 @@
 package croc
 
 import (
+	"context"
 	"strings"
 	"testing"
 
+	"github.com/schollz/croc/v11/src/directquic"
 	"github.com/schollz/peerdiscovery"
 )
 
@@ -28,6 +30,13 @@ func TestClassifyTransferRoute(t *testing.T) {
 			directP2P:  true,
 			peerAddr:   "192.168.1.42:9009",
 			wantTag:    "local-lan-ipv4",
+			wantNotice: false,
+		},
+		{
+			name:       "direct WAN punched IPv4",
+			directP2P:  true,
+			peerAddr:   "203.0.113.5:51234",
+			wantTag:    "direct-wan",
 			wantNotice: false,
 		},
 		{
@@ -110,5 +119,38 @@ func TestClientRejectsUnknownInterfaceFlag(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("expected 'not found' in error, got: %v", err)
+	}
+}
+
+func TestDirectPunchFailureFallsBackToRelayRoute(t *testing.T) {
+	punchErr := directquic.PunchError{
+		Reason: directquic.PunchReasonTimeoutSymmetricNAT,
+		Err:    context.DeadlineExceeded,
+	}
+	if got := directquic.ClassifyPunchFailure(punchErr); got != directquic.PunchReasonTimeoutSymmetricNAT {
+		t.Fatalf("got reason %q, want %q", got, directquic.PunchReasonTimeoutSymmetricNAT)
+	}
+
+	c := &Client{
+		Options: Options{
+			IsSender:         true,
+			Transport:        TransportAuto,
+			P2PSingleEncrypt: true,
+		},
+	}
+	if !c.directFallbackAllowed() {
+		t.Fatal("expected TransportAuto sender to allow relay fallback")
+	}
+
+	// Simulate fallback to relay after direct punch failure.
+	c.selectedDataTransport.Store(selectedTransportRelay)
+	c.setRelayControlRoute("relay.example.com:9009", "cap", false)
+
+	tag, notice := ClassifyTransferRoute(c.peerToPeerDataPath(), "relay.example.com:9009", "")
+	if tag != "relay" || notice != "" {
+		t.Fatalf("after fallback got (%q, %q), want (\"relay\", \"\")", tag, notice)
+	}
+	if _, ok := c.senderP2PSingleEncryptOffer(); ok {
+		t.Fatal("relay fallback must strictly keep AES-GCM enabled")
 	}
 }
