@@ -57,12 +57,18 @@ func TestChunkBufferPoolReuseAndOversizeGuard(t *testing.T) {
 }
 
 func TestConcurrentFourStreamPooledTransferIntegrity(t *testing.T) {
-	for _, compressed := range []bool{false, true} {
-		name := "uncompressed"
-		if compressed {
-			name = "compressed"
-		}
-		t.Run(name, func(t *testing.T) {
+	cases := []struct {
+		name              string
+		compressed        bool
+		useActiveSnapshot bool
+	}{
+		{name: "uncompressed-atomic-fastpath", compressed: false, useActiveSnapshot: true},
+		{name: "compressed-atomic-fastpath", compressed: true, useActiveSnapshot: true},
+		{name: "uncompressed-fallback-mutex", compressed: false, useActiveSnapshot: false},
+	}
+	for _, tc := range cases {
+		compressed := tc.compressed
+		t.Run(tc.name, func(t *testing.T) {
 			const (
 				numStreams = 4
 				chunkSize  = models.STREAM_BUFFER_SIZE / 2
@@ -159,6 +165,9 @@ func TestConcurrentFourStreamPooledTransferIntegrity(t *testing.T) {
 				mutex:                     &sync.Mutex{},
 				receiveMutex:              &sync.Mutex{},
 				stop:                      newStop(ctx),
+			}
+			if tc.useActiveSnapshot {
+				receiver.setActiveReceiveFile(fwrite, fileSize, chunkCount)
 			}
 
 			sendAttempt := &transferAttemptState{ctx: ctx, errc: make(chan error, numStreams)}
@@ -389,4 +398,181 @@ func BenchmarkChunkTransferHotPath(b *testing.B) {
 	b.Run("pooled-uncompressed", func(b *testing.B) { runBench(b, true, false) })
 	b.Run("unpooled-compressed", func(b *testing.B) { runBench(b, false, true) })
 	b.Run("pooled-compressed", func(b *testing.B) { runBench(b, true, true) })
+}
+
+// BenchmarkConcurrentFourStreamTransfer measures 4-stream concurrent file
+// transfer throughput and allocations comparing legacy per-chunk mutex locking
+// against batched chunk claiming, atomic receive tracking, and batched progress.
+func BenchmarkConcurrentFourStreamTransfer(b *testing.B) {
+	const (
+		numStreams = 4
+		chunkSize  = models.STREAM_BUFFER_SIZE / 2
+		fileSize   = 4 * 1024 * 1024 // 4 MiB = 128 chunks per iteration
+		chunkCount = fileSize / chunkSize
+	)
+
+	srcData := make([]byte, fileSize)
+	if _, err := rand.Read(srcData); err != nil {
+		b.Fatal(err)
+	}
+	tmpDir := b.TempDir()
+	srcPath := filepath.Join(tmpDir, "bench-src.bin")
+	if err := os.WriteFile(srcPath, srcData, 0o600); err != nil {
+		b.Fatal(err)
+	}
+	key := bytes.Repeat([]byte{0x55}, 32)
+	aead, err := crypt.NewAESGCM(key)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	runFourStream := func(b *testing.B, optimized bool) {
+		b.ReportAllocs()
+		b.SetBytes(fileSize)
+
+		for iter := range b.N {
+			b.StopTimer()
+			fread, err := os.Open(srcPath)
+			if err != nil {
+				b.Fatal(err)
+			}
+			dstPath := filepath.Join(tmpDir, "bench-dst.bin")
+			fwrite, err := os.OpenFile(dstPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+			if err != nil {
+				fread.Close()
+				b.Fatal(err)
+			}
+
+			ctrlSendConn, ctrlRecvConn := net.Pipe()
+			ctrlSendComm := comm.New(ctrlSendConn)
+			ctrlRecvComm := comm.New(ctrlRecvConn)
+
+			sendComms := make([]*comm.Comm, numStreams)
+			recvComms := make([]*comm.Comm, numStreams)
+			for i := range numStreams {
+				sConn, rConn := net.Pipe()
+				sendComms[i] = comm.New(sConn)
+				recvComms[i] = comm.New(rConn)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			sender := &Client{
+				Key:          key,
+				dataAEAD:     aead,
+				mutex:        &sync.Mutex{},
+				receiveMutex: &sync.Mutex{},
+				stop:         newStop(ctx),
+			}
+			receiver := &Client{
+				Key:                       key,
+				dataAEAD:                  aead,
+				conn:                      []*comm.Comm{ctrlRecvComm},
+				FilesToTransfer:           []FileInfo{{Name: "bench-dst.bin", Size: fileSize, IsCompressed: false}},
+				FilesToTransferCurrentNum: 0,
+				CurrentFile:               fwrite,
+				CurrentFileChunkCount:     chunkCount,
+				peerPerFileCompression:    true,
+				mutex:                     &sync.Mutex{},
+				receiveMutex:              &sync.Mutex{},
+				stop:                      newStop(ctx),
+			}
+			if optimized {
+				receiver.setActiveReceiveFile(fwrite, fileSize, chunkCount)
+			}
+
+			queue := newRequestedChunkQueue(nil, fileSize, chunkSize, nil)
+			sendAttempt := &transferAttemptState{ctx: ctx, errc: make(chan error, numStreams)}
+			recvAttempt := &transferAttemptState{ctx: ctx, errc: make(chan error, numStreams)}
+
+			closeDone := make(chan error, 1)
+			go func() {
+				raw, rErr := ctrlSendComm.Receive()
+				if rErr != nil {
+					closeDone <- rErr
+					return
+				}
+				_, dErr := message.Decode(key, raw)
+				closeDone <- dErr
+			}()
+
+			b.StartTimer()
+			var recvWG sync.WaitGroup
+			for i := range numStreams {
+				recvWG.Add(1)
+				go func(idx int) {
+					defer recvWG.Done()
+					receiver.receiveData(idx, recvComms[idx], recvAttempt)
+				}(i)
+			}
+
+			var sendWG sync.WaitGroup
+			for i := range numStreams {
+				sendWG.Add(1)
+				go func(idx int) {
+					defer sendWG.Done()
+					if optimized {
+						sender.sendData(idx, sendComms[idx], fread, queue, sendAttempt)
+						return
+					}
+					// Legacy per-chunk lock path for apples-to-apples comparison.
+					payloadPtr := getChunkBuffer(8 + chunkSize)
+					payload := *payloadPtr
+					defer putChunkBuffer(payloadPtr)
+					encPtr := getChunkBuffer(0)
+					encBuf := *encPtr
+					defer func() {
+						*encPtr = encBuf
+						putChunkBuffer(encPtr)
+					}()
+					for {
+						readingPos, ok := queue.claim()
+						if !ok {
+							return
+						}
+						n, errRead := fread.ReadAt(payload[8:], readingPos)
+						if n > 0 {
+							binary.LittleEndian.PutUint64(payload[:8], uint64(readingPos))
+							dataToSend, encErr := crypt.EncryptAEADTo(encBuf, payload[:8+n], sender.dataAEAD)
+							if encErr != nil {
+								sendAttempt.report(encErr)
+								return
+							}
+							encBuf = dataToSend
+							if sErr := sendComms[idx].Send(dataToSend); sErr != nil {
+								return
+							}
+							sender.addProgress(int64(n))
+							sender.mutex.Lock()
+							sender.TotalSent += int64(n)
+							sender.mutex.Unlock()
+							queue.complete()
+						}
+						if errRead == io.EOF {
+							return
+						}
+					}
+				}(i)
+			}
+
+			sendWG.Wait()
+			if err := <-closeDone; err != nil {
+				b.Fatalf("iter %d close-sender: %v", iter, err)
+			}
+			b.StopTimer()
+
+			for i := range numStreams {
+				sendComms[i].Close()
+				recvComms[i].Close()
+			}
+			recvWG.Wait()
+			ctrlSendConn.Close()
+			ctrlRecvConn.Close()
+			fwrite.Close()
+			fread.Close()
+			cancel()
+		}
+	}
+
+	b.Run("legacy-per-chunk-locks", func(b *testing.B) { runFourStream(b, false) })
+	b.Run("optimized-batched-atomic", func(b *testing.B) { runFourStream(b, true) })
 }

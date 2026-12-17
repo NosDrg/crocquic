@@ -611,9 +611,8 @@ func TestBundleReconnectRestartsFirstUnfinishedPayload(t *testing.T) {
 					if queue == nil || queue.progress == nil {
 						return false
 					}
-					queue.mu.Lock()
-					progressing := queue.completed > 0 && queue.completed < queue.total
-					queue.mu.Unlock()
+					completed := queue.completed.Load()
+					progressing := completed > 0 && completed < queue.total
 					return progressing && sender.connection(connectionIndex) != nil
 				})
 				if active {

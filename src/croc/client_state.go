@@ -155,24 +155,29 @@ func (c *Client) setProgressBar(bar *progressbar.ProgressBar) {
 }
 
 func (c *Client) addProgress(delta int64) {
-	if display := c.progressDisplaySnapshot(); display != nil {
-		display.advance("", 0, delta)
+	if delta <= 0 {
+		return
 	}
 	c.barMu.RLock()
+	display := c.progressDisplay
 	bar := c.bar
 	c.barMu.RUnlock()
+	if display != nil {
+		display.advance("", 0, delta)
+	}
 	if bar != nil {
 		_ = bar.Add64(delta)
 	}
 }
 
 func (c *Client) finishProgress() {
-	if display := c.progressDisplaySnapshot(); display != nil {
-		display.finishUnit()
-	}
 	c.barMu.RLock()
+	display := c.progressDisplay
 	bar := c.bar
 	c.barMu.RUnlock()
+	if display != nil {
+		display.finishUnit()
+	}
 	if bar != nil {
 		_ = bar.Finish()
 	}

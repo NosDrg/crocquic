@@ -4,11 +4,20 @@ import (
 	"errors"
 	"os"
 	"sync"
+	"sync/atomic"
 
 	"github.com/schollz/croc/v11/src/comm"
 	log "github.com/schollz/croc/v11/src/logger"
 	"github.com/schollz/croc/v11/src/models"
 	"github.com/schollz/croc/v11/src/utils"
+)
+
+const (
+	// senderChunkBatchSize is the number of consecutive 32 KiB chunks claimed
+	// per queue lock acquisition on large files (256 KiB per lock).
+	senderChunkBatchSize = 8
+	// minChunksForBatching preserves single-chunk load balancing for small files.
+	minChunksForBatching = 64
 )
 
 // requestedChunkQueue assigns every requested file offset to exactly one
@@ -23,8 +32,8 @@ type requestedChunkQueue struct {
 	ranges     []int64
 	next       int   // index of the current range start in ranges
 	step       int64 // chunks already claimed from the current range
-	total      int
-	completed  int
+	total      int64
+	completed  atomic.Int64
 	done       sync.Once
 	onDone     func()
 }
@@ -37,7 +46,7 @@ func newRequestedChunkQueue(ranges []int64, fileSize, chunkSize int64, onDone fu
 	// claim hands out exactly total offsets, otherwise onDone would never run
 	for i := 2; i < len(ranges); i += 2 {
 		if ranges[i] > 0 {
-			queue.total += int(ranges[i])
+			queue.total += ranges[i]
 		}
 	}
 	if queue.total == 0 {
@@ -47,25 +56,43 @@ func newRequestedChunkQueue(ranges []int64, fileSize, chunkSize int64, onDone fu
 }
 
 func (q *requestedChunkQueue) claim() (int64, bool) {
+	start, _, count := q.claimBatch(1)
+	if count == 0 {
+		return 0, false
+	}
+	return start, true
+}
+
+// claimBatch reserves up to maxBatch consecutive chunk offsets from the current
+// range under a single lock acquisition to reduce contention across workers.
+func (q *requestedChunkQueue) claimBatch(maxBatch int) (startOffset int64, stride int64, count int) {
+	if maxBatch < 1 {
+		maxBatch = 1
+	}
+	if q.total < minChunksForBatching {
+		maxBatch = 1
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for ; q.next+1 < len(q.ranges); q.next += 2 {
-		if q.step < q.ranges[q.next+1] {
-			offset := q.ranges[q.next] + q.step*q.ranges[0]
-			q.step++
-			return offset, true
+		avail := q.ranges[q.next+1] - q.step
+		if avail > 0 {
+			take := int64(maxBatch)
+			if avail < take {
+				take = avail
+			}
+			stride = q.ranges[0]
+			startOffset = q.ranges[q.next] + q.step*stride
+			q.step += take
+			return startOffset, stride, int(take)
 		}
 		q.step = 0
 	}
-	return 0, false
+	return 0, 0, 0
 }
 
 func (q *requestedChunkQueue) complete() {
-	q.mu.Lock()
-	q.completed++
-	finished := q.completed == q.total
-	q.mu.Unlock()
-	if finished {
+	if q.completed.Add(1) == q.total {
 		q.signalDone()
 	}
 }

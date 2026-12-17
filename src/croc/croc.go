@@ -228,6 +228,7 @@ type Client struct {
 	CurrentFileChunkCount  int
 	CurrentFileIsClosed    bool
 	LastFolder             string
+	activeReceive          atomic.Pointer[activeReceiveFile]
 
 	TotalSent              int64
 	TotalChunksTransferred int
@@ -755,6 +756,7 @@ func (c *Client) closeAttempt() {
 		}
 		c.CurrentFileIsClosed = true
 	}
+	c.markActiveReceiveClosed()
 	c.receiveMutex.Unlock()
 	c.senderDataMu.Lock()
 	sendFile := c.senderDataFile
@@ -2447,6 +2449,7 @@ controlLoop:
 			c.CurrentFile.Close()
 			c.CurrentFileIsClosed = true
 		}
+		c.markActiveReceiveClosed()
 		c.receiveMutex.Unlock()
 		root, rootErr := c.receiveFilesystem()
 		if rootErr != nil {
@@ -3371,6 +3374,7 @@ func (c *Client) recipientGetFileReady(finished bool) (err error) {
 		c.TotalSent = 0
 		c.TotalChunksTransferred = 0
 		c.CurrentFileIsClosed = false
+		c.setActiveReceiveFile(c.CurrentFile, c.FilesToTransfer[c.FilesToTransferCurrentNum].Size, c.CurrentFileChunkCount)
 	}
 	c.receiveMutex.Unlock()
 	if err != nil {
@@ -3674,6 +3678,43 @@ func (c *Client) setBar() {
 	}
 }
 
+const (
+	// progressBatchBytes coalesces progress-bar and shared TotalSent updates
+	// across 8 chunks (256 KiB) per worker to minimize mutex contention.
+	progressBatchBytes = 256 * 1024
+)
+
+// activeReceiveFile holds the immutable file handle and atomic chunk/byte
+// counters for the file currently being received, allowing concurrent receive
+// workers to perform WriteAt and progress accounting without locking
+// receiveMutex on every 32 KiB chunk.
+type activeReceiveFile struct {
+	file       *os.File
+	fileSize   int64
+	chunkCount int64
+	closed     atomic.Bool
+	bytes      atomic.Int64
+	chunks     atomic.Int64
+}
+
+func (c *Client) setActiveReceiveFile(file *os.File, fileSize int64, chunkCount int) {
+	if file == nil {
+		c.activeReceive.Store(nil)
+		return
+	}
+	c.activeReceive.Store(&activeReceiveFile{
+		file:       file,
+		fileSize:   fileSize,
+		chunkCount: int64(chunkCount),
+	})
+}
+
+func (c *Client) markActiveReceiveClosed() {
+	if state := c.activeReceive.Load(); state != nil {
+		state.closed.Store(true)
+	}
+}
+
 var (
 	pingMessageBytes       = []byte{1}
 	disconnectMessageBytes = []byte("disconnect")
@@ -3698,6 +3739,16 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 		*decompressedPtr = decompressedBuffer
 		putChunkBuffer(decompressedPtr)
 	}()
+
+	var pendingProgress int64
+	flushProgress := func() {
+		if pendingProgress > 0 {
+			c.addProgress(pendingProgress)
+			pendingProgress = 0
+		}
+	}
+	defer flushProgress()
+
 	for {
 		data, err := dataConn.ReceiveInto(receiveBuffer)
 		if err != nil {
@@ -3766,21 +3817,31 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 
 		// get position
 		position := binary.LittleEndian.Uint64(data[:8])
-		fileSize := c.FilesToTransfer[c.FilesToTransferCurrentNum].Size
-		if err = chunkFits(fileSize, position, len(data)-8); err != nil {
+		chunkPayload := data[8:]
+		chunkLen := int64(len(chunkPayload))
+		activeState := c.activeReceive.Load()
+		var fileSize int64
+		if activeState != nil {
+			fileSize = activeState.fileSize
+		} else {
+			fileSize = c.FilesToTransfer[c.FilesToTransferCurrentNum].Size
+		}
+		if err = chunkFits(fileSize, position, len(chunkPayload)); err != nil {
 			attempt.report(fmt.Errorf("invalid data chunk bounds: %w", err))
 			return
 		}
 		positionInt64 := int64(position)
 
-		c.receiveMutex.Lock()
-		if c.CurrentFileIsClosed || c.CurrentFile == nil {
-			c.receiveMutex.Unlock()
-			log.Tracef("was closed %d", i)
-			return
-		}
+		// Check cancellation before touching disk or locks.
 		if err := c.ctxErr(); err != nil {
+			c.receiveMutex.Lock()
+			if c.CurrentFileIsClosed || c.CurrentFile == nil {
+				c.receiveMutex.Unlock()
+				log.Tracef("was closed %d", i)
+				return
+			}
 			c.CurrentFileIsClosed = true
+			c.markActiveReceiveClosed()
 			file := c.CurrentFile
 			c.receiveMutex.Unlock()
 			log.Tracef("stopping: %v", err)
@@ -3797,33 +3858,79 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 			}
 			return
 		}
-		receiveFile := c.CurrentFile
-		c.receiveMutex.Unlock()
 
-		// os.File supports concurrent WriteAt calls. Keep disk I/O outside the
-		// state lock so all relay connections can write in parallel.
-		_, err = receiveFile.WriteAt(data[8:], positionInt64)
-		if err != nil {
-			attempt.report(err)
-			return
-		}
-		benchmetrics.Global.RawFileRxBytes.Add(uint64(len(data[8:])))
+		var receiveFile *os.File
+		var finished bool
+		if activeState != nil {
+			if activeState.closed.Load() {
+				log.Tracef("was closed %d", i)
+				return
+			}
+			receiveFile = activeState.file
 
-		c.receiveMutex.Lock()
-		if c.CurrentFileIsClosed || c.CurrentFile != receiveFile {
+			// os.File supports concurrent WriteAt calls. Keep disk I/O and
+			// per-chunk counter updates lock-free across all data streams.
+			_, err = receiveFile.WriteAt(chunkPayload, positionInt64)
+			if err != nil {
+				attempt.report(err)
+				return
+			}
+			benchmetrics.Global.RawFileRxBytes.Add(uint64(chunkLen))
+
+			if activeState.closed.Load() {
+				return
+			}
+			totalBytes := activeState.bytes.Add(chunkLen)
+			totalChunks := activeState.chunks.Add(1)
+			if totalChunks == activeState.chunkCount || totalBytes == activeState.fileSize {
+				c.receiveMutex.Lock()
+				c.TotalSent = totalBytes
+				c.TotalChunksTransferred = int(totalChunks)
+				if !c.CurrentFileIsClosed && c.CurrentFile == receiveFile {
+					c.CurrentFileIsClosed = true
+					activeState.closed.Store(true)
+					finished = true
+				}
+				c.receiveMutex.Unlock()
+			}
+		} else {
+			c.receiveMutex.Lock()
+			if c.CurrentFileIsClosed || c.CurrentFile == nil {
+				c.receiveMutex.Unlock()
+				log.Tracef("was closed %d", i)
+				return
+			}
+			receiveFile = c.CurrentFile
 			c.receiveMutex.Unlock()
-			return
-		}
-		c.TotalSent += int64(len(data[8:]))
-		c.TotalChunksTransferred++
-		finished := c.TotalChunksTransferred == c.CurrentFileChunkCount ||
-			c.TotalSent == c.FilesToTransfer[c.FilesToTransferCurrentNum].Size
-		if finished {
-			c.CurrentFileIsClosed = true
-		}
-		c.receiveMutex.Unlock()
 
-		c.addProgress(int64(len(data[8:])))
+			// os.File supports concurrent WriteAt calls. Keep disk I/O outside the
+			// state lock so all data connections can write in parallel.
+			_, err = receiveFile.WriteAt(chunkPayload, positionInt64)
+			if err != nil {
+				attempt.report(err)
+				return
+			}
+			benchmetrics.Global.RawFileRxBytes.Add(uint64(chunkLen))
+
+			c.receiveMutex.Lock()
+			if c.CurrentFileIsClosed || c.CurrentFile != receiveFile {
+				c.receiveMutex.Unlock()
+				return
+			}
+			c.TotalSent += chunkLen
+			c.TotalChunksTransferred++
+			finished = c.TotalChunksTransferred == c.CurrentFileChunkCount ||
+				c.TotalSent == c.FilesToTransfer[c.FilesToTransferCurrentNum].Size
+			if finished {
+				c.CurrentFileIsClosed = true
+			}
+			c.receiveMutex.Unlock()
+		}
+
+		pendingProgress += chunkLen
+		if finished || pendingProgress >= progressBatchBytes {
+			flushProgress()
+		}
 		if finished {
 			log.Debug("finished receiving!")
 			if err = receiveFile.Close(); err != nil {
@@ -3915,6 +4022,22 @@ func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *req
 		*compressedPtr = compressedBuffer
 		putChunkBuffer(compressedPtr)
 	}()
+	var pendingSent int64
+	var pendingProgress int64
+	flushCounters := func() {
+		if pendingProgress > 0 {
+			c.addProgress(pendingProgress)
+			pendingProgress = 0
+		}
+		if pendingSent > 0 {
+			c.mutex.Lock()
+			c.TotalSent += pendingSent
+			c.mutex.Unlock()
+			pendingSent = 0
+		}
+	}
+	defer flushCounters()
+
 	for {
 		if err := c.ctxErr(); err != nil {
 			log.Tracef("stopping send %d: %v", i, err)
@@ -3923,82 +4046,96 @@ func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *req
 		if attempt.ctx != nil && attempt.ctx.Err() != nil {
 			return
 		}
-		readingPos, ok := queue.claim()
-		if !ok {
+		startOffset, stride, batchCount := queue.claimBatch(senderChunkBatchSize)
+		if batchCount == 0 {
 			return
 		}
 
-		n, errRead := fread.ReadAt(payload[8:], readingPos)
-		if n == 0 {
-			if attempt.ctx != nil && attempt.ctx.Err() != nil {
-				return
-			}
-			if errRead == nil {
-				errRead = io.ErrUnexpectedEOF
-			}
-			attempt.report(errRead)
-			return
-		}
-		if c.limiter != nil {
-			r := c.limiter.ReserveN(time.Now(), n)
-			log.Debugf("Limiting Upload for %d", r.Delay())
-			timer := time.NewTimer(r.Delay())
-			select {
-			case <-timer.C:
-			case <-c.stop.ctx.Done():
-				r.Cancel()
-				timer.Stop()
-				return
-			case <-attempt.contextDone():
-				r.Cancel()
-				timer.Stop()
-				return
-			}
-		}
-		if n > 0 {
-			binary.LittleEndian.PutUint64(payload[:8], uint64(readingPos))
-			plain := payload[:8+n]
-			var dataToSend []byte
-			var err error
-			if queue.compressed {
-				compressedBuffer = compress.CompressTo(compressedBuffer, plain)
-				dataToSend, err = crypt.EncryptAEADTo(encryptedBuffer, compressedBuffer, c.dataAEAD)
-			} else {
-				dataToSend, err = crypt.EncryptAEADTo(encryptedBuffer, plain, c.dataAEAD)
-			}
-			if err != nil {
-				attempt.report(err)
-				return
-			}
-			encryptedBuffer = dataToSend
-			benchmetrics.MarkFirstByte()
-			if err = dataConn.Send(dataToSend); err != nil {
-				if c.ctxErr() == nil {
-					attempt.report(transferDisconnectError{err: err})
+		for batchIdx := range batchCount {
+			if batchIdx > 0 {
+				if err := c.ctxErr(); err != nil {
+					log.Tracef("stopping send %d: %v", i, err)
+					return
 				}
-				return
+				if attempt.ctx != nil && attempt.ctx.Err() != nil {
+					return
+				}
 			}
-			benchmetrics.Global.RawFileTxBytes.Add(uint64(n))
-			if queue.progress != nil {
-				queue.progress(readingPos, n)
-			} else {
-				c.addProgress(int64(n))
-			}
-			c.mutex.Lock()
-			c.TotalSent += int64(n)
-			c.mutex.Unlock()
-			queue.complete()
-		}
+			readingPos := startOffset + int64(batchIdx)*stride
 
-		if errRead != nil {
-			if attempt.ctx != nil && attempt.ctx.Err() != nil {
+			n, errRead := fread.ReadAt(payload[8:], readingPos)
+			if n == 0 {
+				if attempt.ctx != nil && attempt.ctx.Err() != nil {
+					return
+				}
+				if errRead == nil {
+					errRead = io.ErrUnexpectedEOF
+				}
+				attempt.report(errRead)
 				return
 			}
-			if errRead == io.EOF {
-				break
+			if c.limiter != nil {
+				r := c.limiter.ReserveN(time.Now(), n)
+				log.Debugf("Limiting Upload for %d", r.Delay())
+				timer := time.NewTimer(r.Delay())
+				select {
+				case <-timer.C:
+				case <-c.stop.ctx.Done():
+					r.Cancel()
+					timer.Stop()
+					return
+				case <-attempt.contextDone():
+					r.Cancel()
+					timer.Stop()
+					return
+				}
 			}
-			attempt.report(errRead)
-			return
+			if n > 0 {
+				binary.LittleEndian.PutUint64(payload[:8], uint64(readingPos))
+				plain := payload[:8+n]
+				var dataToSend []byte
+				var err error
+				if queue.compressed {
+					compressedBuffer = compress.CompressTo(compressedBuffer, plain)
+					dataToSend, err = crypt.EncryptAEADTo(encryptedBuffer, compressedBuffer, c.dataAEAD)
+				} else {
+					dataToSend, err = crypt.EncryptAEADTo(encryptedBuffer, plain, c.dataAEAD)
+				}
+				if err != nil {
+					attempt.report(err)
+					return
+				}
+				encryptedBuffer = dataToSend
+				benchmetrics.MarkFirstByte()
+				if err = dataConn.Send(dataToSend); err != nil {
+					if c.ctxErr() == nil {
+						attempt.report(transferDisconnectError{err: err})
+					}
+					return
+				}
+				benchmetrics.Global.RawFileTxBytes.Add(uint64(n))
+				if queue.progress != nil {
+					queue.progress(readingPos, n)
+				} else {
+					pendingProgress += int64(n)
+				}
+				pendingSent += int64(n)
+				if pendingSent >= progressBatchBytes {
+					flushCounters()
+				}
+				queue.complete()
+			}
+
+			if errRead != nil {
+				if attempt.ctx != nil && attempt.ctx.Err() != nil {
+					return
+				}
+				if errRead == io.EOF {
+					return
+				}
+				attempt.report(errRead)
+				return
+			}
 		}
 	}
 }
