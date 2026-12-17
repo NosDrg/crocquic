@@ -37,16 +37,22 @@ const (
 type Config struct{ CAFile, CertFile, KeyFile, ServerName string }
 type poolEntry struct {
 	ready     chan struct{}
+	mu        sync.Mutex
 	conn      *quic.Conn
 	err       error
+	remote    *net.UDPAddr
 	transport *quic.Transport
 	packet    net.PacketConn
+	oldPaths  []*quic.Path
+	oldTrs    []*quic.Transport
+	oldPkts   []net.PacketConn
 }
 type Manager struct {
 	mu                   sync.Mutex
 	ctx                  context.Context
 	cancel               context.CancelFunc
 	clientTLS, serverTLS *tls.Config
+	tokenStore           quic.TokenStore
 	pools                map[string]*poolEntry
 	routes               map[string]string
 	server               *quic.Listener
@@ -73,6 +79,7 @@ func Options() *quic.Config {
 		MaxConnectionReceiveWindow:     DefaultMaxConnectionReceiveWindow,
 		MaxIncomingStreams:             64,
 		MaxIncomingUniStreams:          0,
+		Allow0RTT:                      true,
 	}
 }
 
@@ -145,7 +152,19 @@ func New(ctx context.Context, c Config) (*Manager, error) {
 			return nil, errors.New("TLS CA file contains no certificates")
 		}
 	}
-	m := &Manager{clientTLS: &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, ServerName: c.ServerName, NextProtos: []string{ALPN}}, pools: map[string]*poolEntry{}, routes: map[string]string{}, listeners: map[int]*virtualListener{}}
+	m := &Manager{
+		clientTLS: &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			RootCAs:            roots,
+			ServerName:         c.ServerName,
+			NextProtos:         []string{ALPN},
+			ClientSessionCache: tls.NewLRUClientSessionCache(64),
+		},
+		tokenStore: quic.NewLRUTokenStore(64, 4),
+		pools:      map[string]*poolEntry{},
+		routes:     map[string]string{},
+		listeners:  map[int]*virtualListener{},
+	}
 	m.ctx, m.cancel = context.WithCancel(ctx)
 	// A relay is untrusted. Automatic mode authenticates peers through PAKE,
 	// rather than pretending a self-issued relay certificate has a public CA.
@@ -158,14 +177,24 @@ func New(ctx context.Context, c Config) (*Manager, error) {
 		m.cancel()
 		return nil, err
 	}
-	m.serverTLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, NextProtos: []string{ALPN}}
+	m.serverTLS = &tls.Config{
+		MinVersion:             tls.VersionTLS13,
+		Certificates:           []tls.Certificate{cert},
+		NextProtos:             []string{ALPN},
+		SessionTicketsDisabled: false,
+	}
 
 	if c.CertFile != "" || c.KeyFile != "" {
 		cert, e := tls.LoadX509KeyPair(c.CertFile, c.KeyFile)
 		if e != nil {
 			return nil, e
 		}
-		m.serverTLS = &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, NextProtos: []string{ALPN}}
+		m.serverTLS = &tls.Config{
+			MinVersion:             tls.VersionTLS13,
+			Certificates:           []tls.Certificate{cert},
+			NextProtos:             []string{ALPN},
+			SessionTicketsDisabled: false,
+		}
 	}
 	return m, nil
 }
@@ -234,18 +263,16 @@ func (m *Manager) Dial(ctx context.Context, address string) (net.Conn, error) {
 	}
 	m.mu.Unlock()
 	if stale != nil {
-		if stale.transport != nil {
-			_ = stale.transport.Close()
-		}
-		if stale.packet != nil {
-			_ = stale.packet.Close()
-		}
+		stale.closeAll("stale connection")
 	}
 	if fresh {
 		cfg := m.clientTLS.Clone()
+		qcfg := Options()
+		qcfg.TokenStore = m.tokenStore
 		var remote *net.UDPAddr
 		remote, entry.err = ResolveUDPAddr(ctx, "udp", base)
 		if entry.err == nil {
+			entry.remote = remote
 			entry.packet, entry.err = dialDatagram(remote)
 		}
 		if entry.err == nil {
@@ -253,7 +280,10 @@ func (m *Manager) Dial(ctx context.Context, address string) (net.Conn, error) {
 			if cfg.ServerName == "" {
 				cfg.ServerName, _, _ = net.SplitHostPort(base)
 			}
-			entry.conn, entry.err = entry.transport.Dial(ctx, remote, cfg, Options())
+			// Use standard confirmed Dial (with TLS 1.3 session ticket cache and
+			// QUIC TokenStore) rather than DialEarly so PAKE and TLSChannelBinding
+			// never run on replayable 0-RTT early data.
+			entry.conn, entry.err = entry.transport.Dial(ctx, remote, cfg, qcfg)
 		}
 		if entry.err != nil {
 			if entry.transport != nil {
@@ -477,19 +507,146 @@ func (m *Manager) Close() error {
 	for _, e := range entries {
 		select {
 		case <-e.ready:
-			if e.conn != nil {
-				_ = e.conn.CloseWithError(0, "client finished")
-			}
-			if e.transport != nil {
-				_ = e.transport.Close()
-			}
-			if e.packet != nil {
-				_ = e.packet.Close()
-			}
+			e.closeAll("client finished")
 		default:
 		}
 	}
 	return nil
+}
+
+func (e *poolEntry) closeAll(reason string) {
+	e.mu.Lock()
+	conn := e.conn
+	tr := e.transport
+	pkt := e.packet
+	oldPaths := e.oldPaths
+	oldTrs := e.oldTrs
+	oldPkts := e.oldPkts
+	e.oldPaths = nil
+	e.oldTrs = nil
+	e.oldPkts = nil
+	e.mu.Unlock()
+
+	if conn != nil {
+		_ = conn.CloseWithError(0, reason)
+	}
+	for _, p := range oldPaths {
+		if p != nil {
+			_ = p.Close()
+		}
+	}
+	if tr != nil {
+		_ = tr.Close()
+	}
+	if pkt != nil {
+		_ = pkt.Close()
+	}
+	for _, otr := range oldTrs {
+		if otr != nil {
+			_ = otr.Close()
+		}
+	}
+	for _, opkt := range oldPkts {
+		if opkt != nil {
+			_ = opkt.Close()
+		}
+	}
+}
+
+// MigrateConnection performs an RFC 9000 active connection migration for the
+// pooled QUIC connection to address by opening a fresh metered UDP socket,
+// probing the new path (PATH_CHALLENGE/PATH_RESPONSE), and switching active
+// traffic onto it without interrupting open streams.
+func (m *Manager) MigrateConnection(ctx context.Context, address string) (net.Addr, error) {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	base := m.routes[address]
+	if base == "" {
+		base = address
+	}
+	entry := m.pools[base]
+	m.mu.Unlock()
+	if entry == nil {
+		return nil, fmt.Errorf("no active QUIC connection for %s", base)
+	}
+	select {
+	case <-entry.ready:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if entry.err != nil || entry.conn == nil {
+		return nil, fmt.Errorf("QUIC connection for %s is not ready", base)
+	}
+
+	entry.mu.Lock()
+	remote := entry.remote
+	conn := entry.conn
+	entry.mu.Unlock()
+	if remote == nil {
+		return nil, errors.New("missing remote UDP address for migration")
+	}
+
+	newPacket, err := dialDatagram(remote)
+	if err != nil {
+		return nil, fmt.Errorf("open migration UDP socket: %w", err)
+	}
+	newTr := &quic.Transport{Conn: newPacket}
+	path, err := conn.AddPath(newTr)
+	if err != nil {
+		_ = newTr.Close()
+		_ = newPacket.Close()
+		return nil, fmt.Errorf("add QUIC migration path: %w", err)
+	}
+	if err := path.Probe(ctx); err != nil {
+		_ = path.Close()
+		_ = newTr.Close()
+		_ = newPacket.Close()
+		return nil, fmt.Errorf("probe QUIC migration path: %w", err)
+	}
+	if err := path.Switch(); err != nil {
+		_ = path.Close()
+		_ = newTr.Close()
+		_ = newPacket.Close()
+		return nil, fmt.Errorf("switch QUIC migration path: %w", err)
+	}
+
+	entry.mu.Lock()
+	if entry.transport != nil {
+		entry.oldTrs = append(entry.oldTrs, entry.transport)
+	}
+	if entry.packet != nil {
+		entry.oldPkts = append(entry.oldPkts, entry.packet)
+	}
+	entry.oldPaths = append(entry.oldPaths, path)
+	entry.transport = newTr
+	entry.packet = newPacket
+	entry.mu.Unlock()
+
+	return newPacket.LocalAddr(), nil
+}
+
+// DropConnection closes and removes the pooled QUIC connection for address
+// while preserving the Manager's TLS session ticket cache and QUIC TokenStore
+// so the next Dial resumes quickly.
+func (m *Manager) DropConnection(address string) {
+	m.mu.Lock()
+	base := m.routes[address]
+	if base == "" {
+		base = address
+	}
+	entry := m.pools[base]
+	delete(m.pools, base)
+	m.mu.Unlock()
+	if entry != nil {
+		select {
+		case <-entry.ready:
+			entry.closeAll("connection reset")
+		default:
+		}
+	}
 }
 
 type virtualListener struct {
@@ -585,6 +742,14 @@ func (c *StreamConn) RelayCapabilityScope() string {
 	return hex.EncodeToString(b)
 }
 
+// TLSConnectionState returns the underlying QUIC connection's TLS state.
+func (c *StreamConn) TLSConnectionState() tls.ConnectionState {
+	if c == nil || c.c == nil {
+		return tls.ConnectionState{}
+	}
+	return c.c.ConnectionState().TLS
+}
+
 // TLSChannelBinding exports a 32-byte TLS 1.3 keying material binding unique
 // to this QUIC connection, allowing direct P2P peers to detect a relay or LAN
 // MITM before bypassing redundant application-layer AES-GCM.
@@ -593,5 +758,8 @@ func (c *StreamConn) TLSChannelBinding() ([]byte, error) {
 		return nil, errors.New("missing QUIC connection")
 	}
 	state := c.c.ConnectionState().TLS
+	if !state.HandshakeComplete {
+		return nil, errors.New("QUIC TLS handshake is not complete")
+	}
 	return state.ExportKeyingMaterial("croc-p2p-channel-binding-v1", nil, 32)
 }
