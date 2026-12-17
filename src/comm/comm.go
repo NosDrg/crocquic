@@ -27,6 +27,49 @@ var ErrMessageTooLarge = errors.New("message too large")
 // control messages enough time to arrive through a relay.
 const messageBodyReadTimeout = 10 * time.Minute
 
+const (
+	// defaultPooledFrameCap covers a 32-64 KiB transfer chunk plus the 8-byte
+	// croc frame header and AEAD overhead in a single contiguous write.
+	defaultPooledFrameCap = 64*1024 + 1024
+	// maxPooledFrameCap prevents large control/manifest frames from being
+	// retained in the buffer pool.
+	maxPooledFrameCap = 128 * 1024
+)
+
+var (
+	frameBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, defaultPooledFrameCap)
+			return &buf
+		},
+	}
+	headerBufPool = sync.Pool{
+		New: func() any {
+			return new([8]byte)
+		},
+	}
+)
+
+func getFrameBuf(size int) *[]byte {
+	bufPtr := frameBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	if cap(buf) < size {
+		buf = make([]byte, size)
+		*bufPtr = buf
+	} else {
+		*bufPtr = buf[:size]
+	}
+	return bufPtr
+}
+
+func putFrameBuf(bufPtr *[]byte) {
+	if bufPtr == nil || cap(*bufPtr) > maxPooledFrameCap {
+		return
+	}
+	*bufPtr = (*bufPtr)[:cap(*bufPtr)]
+	frameBufPool.Put(bufPtr)
+}
+
 // Comm is some basic framed QUIC-stream communication
 type Comm struct {
 	connection net.Conn
@@ -105,6 +148,32 @@ func (c *Comm) writeWithLimit(b []byte, maxMessageSize int) (n int, err error) {
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+
+	frameLen := 8 + len(b)
+	if frameLen <= maxPooledFrameCap {
+		// Assemble header and payload into a pooled contiguous buffer so QUIC
+		// streams receive one write per chunk without escaping net.Buffers.
+		bufPtr := getFrameBuf(frameLen)
+		defer putFrameBuf(bufPtr)
+
+		frame := *bufPtr
+		copy(frame[:4], MAGIC_BYTES)
+		binary.LittleEndian.PutUint32(frame[4:8], uint32(len(b)))
+		copy(frame[8:], b)
+
+		written, writeErr := c.connection.Write(frame)
+		if writeErr != nil {
+			err = fmt.Errorf("connection write failed: %w", writeErr)
+			return
+		}
+		n = written
+		if written != frameLen {
+			err = fmt.Errorf("wanted to write %d but wrote %d", frameLen, written)
+			return
+		}
+		return
+	}
+
 	var header [8]byte
 	copy(header[:4], MAGIC_BYTES)
 	binary.LittleEndian.PutUint32(header[4:], uint32(len(b)))
@@ -153,18 +222,19 @@ func (c *Comm) readWithDeadlineInto(dst []byte, readDeadline time.Time, maxMessa
 		return
 	}
 
-	var header [8]byte
-	_, err = io.ReadFull(c.connection, header[:])
+	headerPtr := headerBufPool.Get().(*[8]byte)
+	defer headerBufPool.Put(headerPtr)
+	_, err = io.ReadFull(c.connection, headerPtr[:])
 	if err != nil {
 		log.Debugf("initial read error: %v", err)
 		return
 	}
-	if !bytes.Equal(header[:4], MAGIC_BYTES) {
-		err = fmt.Errorf("initial bytes are not magic: %x", header[:4])
+	if !bytes.Equal(headerPtr[:4], MAGIC_BYTES) {
+		err = fmt.Errorf("initial bytes are not magic: %x", headerPtr[:4])
 		return
 	}
 
-	numBytesUint32 := binary.LittleEndian.Uint32(header[4:])
+	numBytesUint32 := binary.LittleEndian.Uint32(headerPtr[4:])
 	if numBytesUint32 > uint32(maxMessageSize) {
 		err = fmt.Errorf("%w: %d > %d", ErrMessageTooLarge, numBytesUint32, maxMessageSize)
 		log.Debug(err.Error())

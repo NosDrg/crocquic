@@ -298,9 +298,46 @@ func benchmarkFrameWriter(b *testing.B, payloadSize int, write func(net.Conn) er
 		}
 	}
 	b.StopTimer()
-	connection.Close()
-	listener.Close()
 	if err = <-done; err != nil {
 		b.Fatal(err)
 	}
+	connection.Close()
+	listener.Close()
+}
+
+func BenchmarkCommPooledFrameRoundTrip(b *testing.B) {
+	payload := bytes.Repeat([]byte("croc"), 8*1024)
+	sConn, rConn := net.Pipe()
+	defer sConn.Close()
+	defer rConn.Close()
+	sender := New(sConn)
+	receiver := New(rConn)
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(payload)))
+
+	errCh := make(chan error, 1)
+	go func() {
+		buf := make([]byte, len(payload))
+		for range b.N {
+			var err error
+			buf, err = receiver.ReceiveInto(buf)
+			if err != nil {
+				errCh <- err
+				return
+			}
+		}
+		errCh <- nil
+	}()
+
+	b.ResetTimer()
+	for range b.N {
+		if _, err := sender.Write(payload); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := <-errCh; err != nil {
+		b.Fatal(err)
+	}
+	b.StopTimer()
 }

@@ -3674,6 +3674,11 @@ func (c *Client) setBar() {
 	}
 }
 
+var (
+	pingMessageBytes       = []byte{1}
+	disconnectMessageBytes = []byte("disconnect")
+)
+
 func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemptState) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -3681,8 +3686,18 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 		}
 	}()
 	log.Tracef("%d receiving data", i)
-	var receiveBuffer []byte
-	var decompressedBuffer []byte
+	receivePtr := getChunkBuffer(0)
+	receiveBuffer := *receivePtr
+	defer func() {
+		*receivePtr = receiveBuffer
+		putChunkBuffer(receivePtr)
+	}()
+	decompressedPtr := getChunkBuffer(0)
+	decompressedBuffer := *decompressedPtr
+	defer func() {
+		*decompressedPtr = decompressedBuffer
+		putChunkBuffer(decompressedPtr)
+	}()
 	for {
 		data, err := dataConn.ReceiveInto(receiveBuffer)
 		if err != nil {
@@ -3699,11 +3714,11 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 			return
 		}
 		receiveBuffer = data
-		if bytes.Equal(data, []byte{1}) {
+		if bytes.Equal(data, pingMessageBytes) {
 			log.Trace("got ping")
 			continue
 		}
-		if bytes.Equal(data, []byte("disconnect")) {
+		if bytes.Equal(data, disconnectMessageBytes) {
 			if c.ctxErr() == nil && c.activeTransferStarted() {
 				attempt.report(transferDisconnectError{err: io.EOF})
 			}
@@ -3883,9 +3898,23 @@ func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *req
 	}()
 
 	chunkSize := int64(models.STREAM_BUFFER_SIZE / 2)
-	payload := make([]byte, 8+chunkSize)
-	var encryptedBuffer []byte
-	var compressedBuffer []byte
+	payloadPtr := getChunkBuffer(int(8 + chunkSize))
+	payload := *payloadPtr
+	defer putChunkBuffer(payloadPtr)
+
+	encryptedPtr := getChunkBuffer(0)
+	encryptedBuffer := *encryptedPtr
+	defer func() {
+		*encryptedPtr = encryptedBuffer
+		putChunkBuffer(encryptedPtr)
+	}()
+
+	compressedPtr := getChunkBuffer(0)
+	compressedBuffer := *compressedPtr
+	defer func() {
+		*compressedPtr = compressedBuffer
+		putChunkBuffer(compressedPtr)
+	}()
 	for {
 		if err := c.ctxErr(); err != nil {
 			log.Tracef("stopping send %d: %v", i, err)

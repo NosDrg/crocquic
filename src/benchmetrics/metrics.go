@@ -2,15 +2,17 @@ package benchmetrics
 
 import (
 	"encoding/csv"
-	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"golang.org/x/net/ipv4"
 )
 
 type Collector struct {
@@ -138,15 +140,52 @@ func RecordMetrics(smoothedRTT, latestRTT time.Duration, cwnd int) {
 	}
 }
 
-// MeteredPacketConn wraps net.PacketConn to count exact UDP wire bytes and packets.
+// MeteredPacketConn wraps a generic net.PacketConn to count exact UDP wire bytes and packets.
 type MeteredPacketConn struct {
 	net.PacketConn
 }
 
+// meteredSyscallPacketConn wraps a non-UDPConn net.PacketConn that implements syscall.Conn.
+type meteredSyscallPacketConn struct {
+	MeteredPacketConn
+	sc syscall.Conn
+}
+
+func (m *meteredSyscallPacketConn) SyscallConn() (syscall.RawConn, error) {
+	if m.sc == nil {
+		return nil, syscall.EINVAL
+	}
+	return m.sc.SyscallConn()
+}
+
+// MeteredUDPConn wraps a *net.UDPConn to count wire bytes and packets while
+// preserving quic-go's OOBCapablePacketConn, batch reading, and buffer-sizing
+// optimizations (ECN, DF, UDP GSO/GRO, and OS socket buffer tuning).
+type MeteredUDPConn struct {
+	MeteredPacketConn
+	udp   *net.UDPConn
+	batch *ipv4.PacketConn
+}
+
 // WrapPacketConn enables UDP wire metering when CROC_BENCH_CSV is set.
+// When pc is a *net.UDPConn, it returns a *MeteredUDPConn that forwards buffer
+// sizing, SyscallConn, OOB (ReadMsgUDP/WriteMsgUDP), and ReadBatch methods.
 func WrapPacketConn(pc net.PacketConn) net.PacketConn {
-	if os.Getenv("CROC_BENCH_CSV") == "" {
+	if os.Getenv("CROC_BENCH_CSV") == "" || pc == nil {
 		return pc
+	}
+	if udpConn, ok := pc.(*net.UDPConn); ok {
+		return &MeteredUDPConn{
+			MeteredPacketConn: MeteredPacketConn{PacketConn: udpConn},
+			udp:               udpConn,
+			batch:             ipv4.NewPacketConn(udpConn),
+		}
+	}
+	if sc, ok := pc.(syscall.Conn); ok {
+		return &meteredSyscallPacketConn{
+			MeteredPacketConn: MeteredPacketConn{PacketConn: pc},
+			sc:                sc,
+		}
 	}
 	return &MeteredPacketConn{PacketConn: pc}
 }
@@ -165,6 +204,105 @@ func (m *MeteredPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if n > 0 {
 		Global.WireUDPTxBytes.Add(uint64(n))
 		Global.WireUDPTxPackets.Add(1)
+	}
+	return n, err
+}
+
+func (m *MeteredPacketConn) SetReadBuffer(bytes int) error {
+	if c, ok := m.PacketConn.(interface{ SetReadBuffer(int) error }); ok {
+		return c.SetReadBuffer(bytes)
+	}
+	return nil
+}
+
+func (m *MeteredPacketConn) SetWriteBuffer(bytes int) error {
+	if c, ok := m.PacketConn.(interface{ SetWriteBuffer(int) error }); ok {
+		return c.SetWriteBuffer(bytes)
+	}
+	return nil
+}
+
+func (m *MeteredUDPConn) SyscallConn() (syscall.RawConn, error) {
+	if m.udp == nil {
+		return nil, syscall.EINVAL
+	}
+	return m.udp.SyscallConn()
+}
+
+func (m *MeteredUDPConn) ReadMsgUDP(b, oob []byte) (n, oobn, flags int, addr *net.UDPAddr, err error) {
+	if m.udp == nil {
+		return 0, 0, 0, nil, syscall.EINVAL
+	}
+	n, oobn, flags, addr, err = m.udp.ReadMsgUDP(b, oob)
+	if n > 0 {
+		Global.WireUDPRxBytes.Add(uint64(n))
+		Global.WireUDPRxPackets.Add(1)
+	}
+	return n, oobn, flags, addr, err
+}
+
+func (m *MeteredUDPConn) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (n, oobn int, err error) {
+	if m.udp == nil {
+		return 0, 0, syscall.EINVAL
+	}
+	n, oobn, err = m.udp.WriteMsgUDP(b, oob, addr)
+	written := n
+	if err == nil && written == 0 && len(b) > 0 {
+		written = len(b)
+	}
+	if written > 0 {
+		Global.WireUDPTxBytes.Add(uint64(written))
+		Global.WireUDPTxPackets.Add(1)
+	}
+	return n, oobn, err
+}
+
+func (m *MeteredUDPConn) ReadMsgUDPAddrPort(b, oob []byte) (n, oobn, flags int, addr netip.AddrPort, err error) {
+	if m.udp == nil {
+		return 0, 0, 0, netip.AddrPort{}, syscall.EINVAL
+	}
+	n, oobn, flags, addr, err = m.udp.ReadMsgUDPAddrPort(b, oob)
+	if n > 0 {
+		Global.WireUDPRxBytes.Add(uint64(n))
+		Global.WireUDPRxPackets.Add(1)
+	}
+	return n, oobn, flags, addr, err
+}
+
+func (m *MeteredUDPConn) WriteMsgUDPAddrPort(b, oob []byte, addr netip.AddrPort) (n, oobn int, err error) {
+	if m.udp == nil {
+		return 0, 0, syscall.EINVAL
+	}
+	n, oobn, err = m.udp.WriteMsgUDPAddrPort(b, oob, addr)
+	written := n
+	if err == nil && written == 0 && len(b) > 0 {
+		written = len(b)
+	}
+	if written > 0 {
+		Global.WireUDPTxBytes.Add(uint64(written))
+		Global.WireUDPTxPackets.Add(1)
+	}
+	return n, oobn, err
+}
+
+// ReadBatch forwards batched socket reads used by quic-go's OOB connection on
+// Unix/Linux so received wire bytes and packets are still metered accurately.
+func (m *MeteredUDPConn) ReadBatch(ms []ipv4.Message, flags int) (int, error) {
+	if m.batch == nil {
+		return 0, syscall.EINVAL
+	}
+	n, err := m.batch.ReadBatch(ms, flags)
+	if n > 0 {
+		var totalBytes uint64
+		for i := range n {
+			if ms[i].N > 0 {
+				totalBytes += uint64(ms[i].N)
+			}
+		}
+		if totalBytes > 0 {
+			Global.WireUDPRxBytes.Add(totalBytes)
+		}
+		Global.WireUDPRxPackets.Add(uint64(n))
 	}
 	return n, err
 }
@@ -319,25 +457,4 @@ func writeCSVRow(c *Collector, path, role string) {
 // SetMode updates the actual committed transport route.
 func SetMode(mode string) {
 	Global.Mode = mode
-}
-
-func (m *MeteredPacketConn) SetReadBuffer(bytes int) error {
-	if c, ok := m.PacketConn.(interface{ SetReadBuffer(int) error }); ok {
-		return c.SetReadBuffer(bytes)
-	}
-	return nil
-}
-
-func (m *MeteredPacketConn) SetWriteBuffer(bytes int) error {
-	if c, ok := m.PacketConn.(interface{ SetWriteBuffer(int) error }); ok {
-		return c.SetWriteBuffer(bytes)
-	}
-	return nil
-}
-
-func (m *MeteredPacketConn) SyscallConn() (syscall.RawConn, error) {
-	if sc, ok := m.PacketConn.(syscall.Conn); ok {
-		return sc.SyscallConn()
-	}
-	return nil, errors.New("underlying PacketConn does not implement syscall.Conn")
 }
