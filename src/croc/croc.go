@@ -135,6 +135,7 @@ type Options struct {
 	ExtendedClipboard bool
 	NoUpdateCheck     bool
 	P2PSingleEncrypt  bool
+	Interface         string
 	Transport         TransportMode `json:",omitempty"`
 }
 
@@ -482,6 +483,12 @@ func newClient(ops Options, transport directDataTransport) (c *Client, err error
 		minBurstSize := max(int(uploadLimit), models.STREAM_BUFFER_SIZE)
 		c.limiter = rate.NewLimiter(rate.Limit(uploadLimit), minBurstSize)
 		log.Debugf("Throttling Upload to %#v", c.limiter.Limit())
+	}
+
+	if ops.Interface != "" {
+		if _, err = utils.ValidateInterfaceName(ops.Interface); err != nil {
+			return nil, err
+		}
 	}
 
 	// initialize pake for recipient
@@ -1708,7 +1715,7 @@ func (c *Client) lookupLocalIPs() ([]string, error) {
 	if c.localIPLookup != nil {
 		return c.localIPLookup()
 	}
-	return utils.GetLocalIPs()
+	return utils.GetPrioritizedLocalIPs(c.Options.Interface)
 }
 
 func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
@@ -2694,7 +2701,11 @@ func (c *Client) processSenderInfo(senderInfo SenderInfo) (done bool, err error)
 		fmt.Fprintf(output, "\rReceiving %s (%s) \n", fname, utils.ByteCountDecimal(totalSize))
 	}
 	output, _ := termui.Output(os.Stderr)
-	fmt.Fprintf(output, "\nReceiving (%s)\n", c.transferDirection())
+	routeTag, routeNotice := c.transferRouteSummary()
+	fmt.Fprintf(output, "\nReceiving (%s) [route=%s]\n", c.transferDirection(), routeTag)
+	if !c.Options.DisableLocal && routeNotice != "" {
+		fmt.Fprintf(output, "%s\n", routeNotice)
+	}
 
 	for i := 0; i < len(c.EmptyFoldersToTransfer); i += 1 {
 		root, rootErr := c.receiveFilesystem()

@@ -1,0 +1,114 @@
+package croc
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/schollz/peerdiscovery"
+)
+
+func TestClassifyTransferRoute(t *testing.T) {
+	tests := []struct {
+		name       string
+		directP2P  bool
+		peerAddr   string
+		ifaceName  string
+		wantTag    string
+		wantNotice bool
+	}{
+		{
+			name:       "remote relay",
+			directP2P:  false,
+			peerAddr:   "34.120.1.2:9009",
+			wantTag:    "relay",
+			wantNotice: false,
+		},
+		{
+			name:       "local LAN IPv4",
+			directP2P:  true,
+			peerAddr:   "192.168.1.42:9009",
+			wantTag:    "local-lan-ipv4",
+			wantNotice: false,
+		},
+		{
+			name:       "local Tailscale CGNAT IPv4",
+			directP2P:  true,
+			peerAddr:   "100.101.54.60:9009",
+			wantTag:    "local-vpn",
+			wantNotice: true,
+		},
+		{
+			name:       "local VPN by interface name",
+			directP2P:  true,
+			peerAddr:   "10.8.0.2:9009",
+			ifaceName:  "wg0",
+			wantTag:    "local-vpn",
+			wantNotice: true,
+		},
+		{
+			name:       "local IPv6 link-local",
+			directP2P:  true,
+			peerAddr:   "[fe80::1%Wi-Fi]:9009",
+			wantTag:    "local-ipv6-linklocal",
+			wantNotice: true,
+		},
+		{
+			name:       "local global IPv6",
+			directP2P:  true,
+			peerAddr:   "[2001:db8::5]:9009",
+			wantTag:    "local-lan-ipv6",
+			wantNotice: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tag, notice := ClassifyTransferRoute(tc.directP2P, tc.peerAddr, tc.ifaceName)
+			if tag != tc.wantTag {
+				t.Fatalf("got tag %q, want %q", tag, tc.wantTag)
+			}
+			if tc.wantNotice && notice == "" {
+				t.Fatalf("expected non-empty notice for %s", tc.name)
+			}
+			if !tc.wantNotice && notice != "" {
+				t.Fatalf("expected empty notice for %s, got %q", tc.name, notice)
+			}
+		})
+	}
+}
+
+func TestDiscoveredRelayAddressesPrioritizesLANOverVPNAndLinkLocal(t *testing.T) {
+	discoveries := []peerdiscovery.Discovered{
+		{Address: "fe80::1%Wi-Fi", Payload: []byte("croc-quic-v1:9009")},
+		{Address: "100.101.54.60", Payload: []byte("croc-quic-v1:9009")},
+		{Address: "192.168.1.50", Payload: []byte("croc-quic-v1:9009")},
+	}
+
+	got := discoveredRelayAddresses(discoveries, true)
+	want := []string{
+		"192.168.1.50:9009",
+		"100.101.54.60:9009",
+		"[fe80::1%Wi-Fi]:9009",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("index %d: got %q, want %q (full=%v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+func TestClientRejectsUnknownInterfaceFlag(t *testing.T) {
+	_, err := New(Options{
+		SharedSecret: "test-code-1234",
+		Interface:    "definitely-nonexistent-iface-9999",
+	})
+	if err == nil {
+		t.Fatal("expected error for unknown --iface, got nil")
+	}
+	if !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected 'not found' in error, got: %v", err)
+	}
+}

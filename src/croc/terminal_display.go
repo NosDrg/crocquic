@@ -4,12 +4,14 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path"
 	"strings"
 	"time"
 
 	"github.com/schollz/croc/v11/src/termui"
+	"github.com/schollz/croc/v11/src/utils"
 	"github.com/schollz/progressbar/v3"
 )
 
@@ -114,10 +116,56 @@ func (c *Client) peerToPeerDataPath() bool {
 	case selectedTransportDirect:
 		c.direct.bundleMu.Lock()
 		defer c.direct.bundleMu.Unlock()
-		return directBundlePath(c.direct.bundle) == "direct"
+		p := directBundlePath(c.direct.bundle)
+		return p == "direct" || p == "direct-quic"
 	default:
 		return false
 	}
+}
+
+// ClassifyTransferRoute returns a concise route tag (e.g., "local-lan-ipv4",
+// "local-vpn", "local-ipv6-linklocal", or "relay") and an optional user notice
+// when a local/direct transfer falls back to a VPN or IPv6 link-local route.
+func ClassifyTransferRoute(isDirectP2P bool, peerAddr string, ifaceName string) (tag string, notice string) {
+	if !isDirectP2P {
+		return "relay", ""
+	}
+	host := strings.TrimSpace(peerAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		if utils.IsVPNInterfaceName(ifaceName) {
+			return "local-vpn", "note: using VPN/Tailscale local route (use --no-local to force relay or --iface to pin LAN)"
+		}
+		return "local-lan-ipv4", ""
+	}
+	zone := addr.Zone()
+	if zone == "" {
+		zone = ifaceName
+	}
+	if utils.IsLinkLocalIPv6(addr) {
+		return "local-ipv6-linklocal", "note: using IPv6 link-local route (use --no-local to force relay or --iface to pin LAN)"
+	}
+	if utils.IsCGNATIPv4(addr) || utils.IsVPNInterfaceName(zone) {
+		return "local-vpn", "note: using VPN/Tailscale local route (use --no-local to force relay or --iface to pin LAN)"
+	}
+	if addr.Unmap().Is4() {
+		return "local-lan-ipv4", ""
+	}
+	return "local-lan-ipv6", ""
+}
+
+func (c *Client) transferRouteSummary() (tag string, notice string) {
+	peerAddr := c.ExternalIPConnected
+	if peerAddr == "" {
+		if conn := c.connection(0); conn != nil && conn.Connection() != nil && conn.Connection().RemoteAddr() != nil {
+			peerAddr = conn.Connection().RemoteAddr().String()
+		}
+	}
+	return ClassifyTransferRoute(c.peerToPeerDataPath(), peerAddr, c.Options.Interface)
 }
 
 func (c *Client) transferDirection() string {
@@ -178,7 +226,11 @@ func (c *Client) startSendProgress() {
 		return
 	}
 	output, _ := termui.Output(os.Stderr)
-	fmt.Fprintf(output, "\nSending (%s)\n", c.transferDirection())
+	routeTag, routeNotice := c.transferRouteSummary()
+	fmt.Fprintf(output, "\nSending (%s) [route=%s]\n", c.transferDirection(), routeTag)
+	if !c.Options.DisableLocal && routeNotice != "" {
+		fmt.Fprintf(output, "%s\n", routeNotice)
+	}
 	c.firstSend = true
 	// if there are empty files, show them as already have been transferred now
 	for i := range c.FilesToTransfer {

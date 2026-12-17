@@ -6,12 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/schollz/croc/v11/src/comm"
 	"github.com/schollz/croc/v11/src/models"
 	"github.com/schollz/croc/v11/src/relay"
+	"github.com/schollz/croc/v11/src/utils"
 	"github.com/schollz/peerdiscovery"
 )
 
@@ -152,7 +155,13 @@ func fileDiscoveryPrefix(useQUIC bool) string {
 func discoveredRelayAddresses(discoveries []peerdiscovery.Discovered, quicMode ...bool) []string {
 	useQUIC := len(quicMode) > 0 && quicMode[0]
 	prefix := []byte(fileDiscoveryPrefix(useQUIC))
-	var addresses []string
+	type scoredAddr struct {
+		hostPort string
+		rank     int
+		isV4     bool
+	}
+	var scored []scoredAddr
+	seen := make(map[string]struct{}, len(discoveries))
 	for _, discovery := range discoveries {
 		if !bytes.HasPrefix(discovery.Payload, prefix) {
 			continue
@@ -161,9 +170,88 @@ func discoveredRelayAddresses(discoveries []peerdiscovery.Discovered, quicMode .
 		if port == "" {
 			port = models.DEFAULT_PORT
 		}
-		addresses = append(addresses, net.JoinHostPort(discovery.Address, port))
+		hp := net.JoinHostPort(discovery.Address, port)
+		if _, dup := seen[hp]; dup {
+			continue
+		}
+		seen[hp] = struct{}{}
+
+		rank := utils.RankOtherRoutable
+		isV4 := false
+		if addr, err := netip.ParseAddr(discovery.Address); err == nil {
+			rank = utils.RankLocalAddress(addr.Zone(), addr)
+			isV4 = addr.Unmap().Is4()
+		}
+		scored = append(scored, scoredAddr{hostPort: hp, rank: rank, isV4: isV4})
+	}
+	slices.SortStableFunc(scored, func(a, b scoredAddr) int {
+		if a.rank != b.rank {
+			if a.rank < b.rank {
+				return -1
+			}
+			return 1
+		}
+		if a.isV4 != b.isV4 {
+			if a.isV4 {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.hostPort, b.hostPort)
+	})
+	addresses := make([]string, len(scored))
+	for i, s := range scored {
+		addresses[i] = s.hostPort
 	}
 	return addresses
+}
+
+// filterDiscoveredAddressesByInterface restricts discovered host:port addresses
+// to those reachable on the pinned interface (matching its IPv4/IPv6 subnets
+// or IPv6 link-local zone).
+func filterDiscoveredAddressesByInterface(addresses []string, ifaceFilter string) []string {
+	if strings.TrimSpace(ifaceFilter) == "" || len(addresses) == 0 {
+		return addresses
+	}
+	iface, err := utils.ValidateInterfaceName(ifaceFilter)
+	if err != nil {
+		return nil
+	}
+	ifaceAddrs, err := iface.Addrs()
+	if err != nil {
+		return nil
+	}
+	var nets []*net.IPNet
+	for _, a := range ifaceAddrs {
+		if ipnet, ok := a.(*net.IPNet); ok {
+			nets = append(nets, ipnet)
+		}
+	}
+	var filtered []string
+	for _, hp := range addresses {
+		host, _, splitErr := net.SplitHostPort(hp)
+		if splitErr != nil {
+			continue
+		}
+		addr, parseErr := netip.ParseAddr(host)
+		if parseErr != nil {
+			continue
+		}
+		if addr.Zone() != "" {
+			if strings.EqualFold(addr.Zone(), iface.Name) {
+				filtered = append(filtered, hp)
+			}
+			continue
+		}
+		ip := net.IP(addr.Unmap().AsSlice())
+		for _, ipnet := range nets {
+			if ipnet.Contains(ip) {
+				filtered = append(filtered, hp)
+				break
+			}
+		}
+	}
+	return filtered
 }
 
 // connectReceiverRelayControl overlaps LAN discovery with the public relay
@@ -219,6 +307,9 @@ func (c *Client) connectReceiverRelayControl(publicAddresses ...string) (relayCo
 		case results := <-discoveryResults:
 			discoveryPending = false
 			addresses := discoveredRelayAddresses(results, c.Options.UseQUIC)
+			if c.Options.Interface != "" {
+				addresses = filterDiscoveredAddressesByInterface(addresses, c.Options.Interface)
+			}
 			if len(addresses) == 0 {
 				continue
 			}

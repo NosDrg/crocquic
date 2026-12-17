@@ -572,14 +572,18 @@ func ChunkRangesToChunks(chunkRanges []int64) (chunks []int64) {
 	return
 }
 
-// GetLocalIPs returns all local ips
+// GetLocalIPs returns all local ips ordered by deterministic interface priority.
 func GetLocalIPs() (ips []string, err error) {
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
+	ips, err = GetPrioritizedLocalIPs("")
+	if err == nil && len(ips) > 0 {
+		return ips, nil
+	}
+	addrs, addrErr := net.InterfaceAddrs()
+	if addrErr != nil {
 		if ip := LocalIP(); ip != "" {
 			return []string{ip}, nil
 		}
-		return
+		return nil, addrErr
 	}
 	return localIPsFromAddrs(addrs), nil
 }

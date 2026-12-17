@@ -10,6 +10,7 @@ import (
 	"github.com/schollz/croc/v11/src/directtransport"
 	log "github.com/schollz/croc/v11/src/logger"
 	"github.com/schollz/croc/v11/src/message"
+	"github.com/schollz/croc/v11/src/utils"
 )
 
 type quicDataTransport struct {
@@ -31,7 +32,13 @@ func newQUICDataTransport(c *Client, ops Options) *quicDataTransport {
 	if ops.OnlyLocal {
 		stun = ""
 	}
-	return &quicDataTransport{client: c, config: directquic.Config{Streams: n, STUN: stun, BindIP: ops.QUICBindIP}}
+	bindIP := ops.QUICBindIP
+	if bindIP == "" && ops.Interface != "" {
+		if ips, err := utils.GetPrioritizedLocalIPs(ops.Interface); err == nil && len(ips) > 0 {
+			bindIP = ips[0]
+		}
+	}
+	return &quicDataTransport{client: c, config: directquic.Config{Streams: n, STUN: stun, BindIP: bindIP}}
 }
 func (q *quicDataTransport) Available() bool { return true }
 func (q *quicDataTransport) Listen(ctx context.Context, key []byte, events directtransport.PathEvent) (directDataListener, error) {
