@@ -584,3 +584,14 @@ func (c *StreamConn) RelayCapabilityScope() string {
 	}
 	return hex.EncodeToString(b)
 }
+
+// TLSChannelBinding exports a 32-byte TLS 1.3 keying material binding unique
+// to this QUIC connection, allowing direct P2P peers to detect a relay or LAN
+// MITM before bypassing redundant application-layer AES-GCM.
+func (c *StreamConn) TLSChannelBinding() ([]byte, error) {
+	if c == nil || c.c == nil {
+		return nil, errors.New("missing QUIC connection")
+	}
+	state := c.c.ConnectionState().TLS
+	return state.ExportKeyingMaterial("croc-p2p-channel-binding-v1", nil, 32)
+}

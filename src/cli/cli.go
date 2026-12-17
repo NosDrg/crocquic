@@ -60,6 +60,7 @@ Keys and receive codes are generated automatically.`
 		&flags.BoolFlag{Name: "yes", Usage: "automatically agree to prompts"},
 		&flags.BoolFlag{Name: "stdout", Usage: "write received text/file to stdout"},
 		&flags.BoolFlag{Name: "no-compress", Usage: "disable compression"},
+		&flags.BoolFlag{Name: "p2p-single-encrypt", Usage: "skip redundant app-layer AES-GCM on channel-bound direct P2P QUIC"},
 		&flags.BoolFlag{Name: "ask", Usage: "prompt both sender and recipient"},
 		&flags.BoolFlag{Name: "local", Usage: "use local connections only"},
 		&flags.BoolFlag{Name: "ignore-stdin", Usage: "ignore piped stdin"},
@@ -260,7 +261,7 @@ func baseOptions(c *flags.Context) (croc.Options, error) {
 	if err := loadSettings(c); err != nil {
 		return croc.Options{}, err
 	}
-	o := croc.Options{UseQUIC: true, QUICStreams: 4, QUICStun: "stun:stun.l.google.com:19302", IsSender: false, Debug: c.Bool("debug"), NoPrompt: c.Bool("yes"), RelayAddress: c.String("relay"), RelayAddress6: c.String("relay6"), RelayPassword: determinePass(c), Stdout: c.Bool("stdout"), Ask: c.Bool("ask"), OnlyLocal: c.Bool("local"), IgnoreStdin: c.Bool("ignore-stdin"), Overwrite: c.Bool("overwrite"), Rename: c.Bool("rename"), Curve: c.String("curve"), HashAlgorithm: "xxhash", NoCompress: c.Bool("no-compress"), MulticastAddress: c.String("multicast"), Quiet: c.Bool("quiet"), DisableClipboard: c.Bool("disable-clipboard"), ExtendedClipboard: c.Bool("extended-clipboard"), NoUpdateCheck: true, ThrottleUpload: c.String("throttleUpload"), IP: c.String("ip"), Transport: croc.TransportAuto}
+	o := croc.Options{UseQUIC: true, QUICStreams: 4, QUICStun: "stun:stun.l.google.com:19302", IsSender: false, Debug: c.Bool("debug"), NoPrompt: c.Bool("yes"), RelayAddress: c.String("relay"), RelayAddress6: c.String("relay6"), RelayPassword: determinePass(c), Stdout: c.Bool("stdout"), Ask: c.Bool("ask"), OnlyLocal: c.Bool("local"), IgnoreStdin: c.Bool("ignore-stdin"), Overwrite: c.Bool("overwrite"), Rename: c.Bool("rename"), Curve: c.String("curve"), HashAlgorithm: "xxhash", NoCompress: c.Bool("no-compress"), MulticastAddress: c.String("multicast"), Quiet: c.Bool("quiet"), DisableClipboard: c.Bool("disable-clipboard"), ExtendedClipboard: c.Bool("extended-clipboard"), NoUpdateCheck: true, P2PSingleEncrypt: c.Bool("p2p-single-encrypt"), ThrottleUpload: c.String("throttleUpload"), IP: c.String("ip"), Transport: croc.TransportAuto}
 	if o.OnlyLocal {
 		o.RelayAddress = ""
 		o.RelayAddress6 = ""

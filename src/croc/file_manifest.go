@@ -46,6 +46,7 @@ type fileInfoManifestHeader struct {
 	ReconnectVersion   int            `json:"rv"`
 	NextReconnectRoom  string         `json:"nr,omitempty"`
 	Features           []string       `json:"f,omitempty"`
+	P2PChannelBinding  string         `json:"pb,omitempty"`
 }
 
 type fileInfoManifestBatch struct {
@@ -76,6 +77,7 @@ func fileInfoManifestHeaderFromSenderInfo(info SenderInfo) fileInfoManifestHeade
 		ReconnectVersion:   info.ReconnectVersion,
 		NextReconnectRoom:  info.NextReconnectRoom,
 		Features:           info.Features,
+		P2PChannelBinding:  info.P2PChannelBinding,
 		BundleLimits:       info.BundleLimits,
 	}
 }
@@ -94,6 +96,7 @@ func (h fileInfoManifestHeader) senderInfo(files, emptyFolders []FileInfo) Sende
 		ReconnectVersion:       h.ReconnectVersion,
 		NextReconnectRoom:      h.NextReconnectRoom,
 		Features:               h.Features,
+		P2PChannelBinding:      h.P2PChannelBinding,
 		BundleLimits:           h.BundleLimits,
 	}
 }

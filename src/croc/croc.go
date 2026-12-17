@@ -134,6 +134,7 @@ type Options struct {
 	DisableClipboard  bool
 	ExtendedClipboard bool
 	NoUpdateCheck     bool
+	P2PSingleEncrypt  bool
 	Transport         TransportMode `json:",omitempty"`
 }
 
@@ -236,41 +237,43 @@ type Client struct {
 	dataAEAD               cipher.AEAD
 
 	// framed QUIC stream connections
-	connectionsMu              sync.RWMutex
-	conn                       []*comm.Comm
-	baseRoomName               string
-	pakePassphrase             string
-	pakeInitiator              []byte
-	pakeResponder              []byte
-	pakeCurve                  string
-	pakeKeys                   pakekey.Keys
-	pakeConfirmationPending    bool
-	nextReconnectRoom          string
-	relayControlAddress        string
-	relayCapability            string
-	relayControlPeerToPeer     bool
-	reconnectRelayAddresses    []string
-	reconnectRelayMu           sync.Mutex
-	reconnectVersion           int
-	peerReconnectVersion       int
-	peerPerFileCompression     bool
-	peerInlineMetadata         bool
-	peerProgressiveHash        bool
-	peerChunkedFileInfo        bool
-	peerStagedTransport        bool
-	peerImplicitDirectReady    bool
-	incomingFileManifest       *incomingFileManifest
-	direct                     directClientState
-	transportSelectionReceived bool
-	selectedDataTransport      atomic.Int32
-	senderRouteReady           chan struct{}
-	filesReady                 chan struct{}
-	filesReadyErr              error
-	filesReadyOnce             sync.Once
-	senderRouteReadyOnce       sync.Once
-	externalIPReady            chan struct{}
-	externalIPReadyOnce        sync.Once
-	transferStarted            atomic.Bool
+	connectionsMu               sync.RWMutex
+	conn                        []*comm.Comm
+	p2pSingleEncryptActive      atomic.Bool
+	peerP2PSingleEncryptOffered bool
+	baseRoomName                string
+	pakePassphrase              string
+	pakeInitiator               []byte
+	pakeResponder               []byte
+	pakeCurve                   string
+	pakeKeys                    pakekey.Keys
+	pakeConfirmationPending     bool
+	nextReconnectRoom           string
+	relayControlAddress         string
+	relayCapability             string
+	relayControlPeerToPeer      bool
+	reconnectRelayAddresses     []string
+	reconnectRelayMu            sync.Mutex
+	reconnectVersion            int
+	peerReconnectVersion        int
+	peerPerFileCompression      bool
+	peerInlineMetadata          bool
+	peerProgressiveHash         bool
+	peerChunkedFileInfo         bool
+	peerStagedTransport         bool
+	peerImplicitDirectReady     bool
+	incomingFileManifest        *incomingFileManifest
+	direct                      directClientState
+	transportSelectionReceived  bool
+	selectedDataTransport       atomic.Int32
+	senderRouteReady            chan struct{}
+	filesReady                  chan struct{}
+	filesReadyErr               error
+	filesReadyOnce              sync.Once
+	senderRouteReadyOnce        sync.Once
+	externalIPReady             chan struct{}
+	externalIPReadyOnce         sync.Once
+	transferStarted             atomic.Bool
 	// localRelayPort is the control port of the ephemeral local listener started by
 	// setupLocalRelay(). It is captured before any goroutines that might
 	// overwrite c.Options.RelayPorts are launched.
@@ -363,6 +366,7 @@ type RemoteFileRequest struct {
 	ExternalIP                string `json:",omitempty"`
 	ReconnectVersion          int
 	Features                  []string `json:",omitempty"`
+	P2PChannelBinding         string   `json:",omitempty"`
 }
 
 // SenderInfo lists the files to be transferred
@@ -380,6 +384,7 @@ type SenderInfo struct {
 	ReconnectVersion       int
 	NextReconnectRoom      string
 	Features               []string `json:",omitempty"`
+	P2PChannelBinding      string   `json:",omitempty"`
 }
 
 const (
@@ -798,6 +803,7 @@ func (c *Client) resetForReconnectAttempt(attempt int) error {
 	c.direct.offerReceived = false
 	c.transportSelectionReceived = false
 	c.selectedDataTransport.Store(selectedTransportUnset)
+	c.resetP2PSingleEncrypt()
 	c.relayStandbyMu.Lock()
 	c.relayStandbyReady = false
 	c.relayStandbyMu.Unlock()
@@ -2567,6 +2573,7 @@ func (c *Client) processSenderInfo(senderInfo SenderInfo) (done bool, err error)
 	}
 	c.Options.NoCompress = senderInfo.NoCompress
 	c.peerPerFileCompression = supportsFeature(senderInfo.Features, perFileCompressionFeature)
+	c.evaluateSenderP2PSingleEncryptOffer(senderInfo)
 	c.Options.HashAlgorithm, err = receiveHashAlgorithm(senderInfo.HashAlgorithm, c.peerProgressiveHash)
 	if err != nil {
 		return true, err
@@ -3164,6 +3171,7 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
 		}
 		c.peerReconnectVersion = remoteFile.ReconnectVersion
 		c.peerPerFileCompression = supportsFeature(remoteFile.Features, perFileCompressionFeature)
+		c.activateSenderP2PSingleEncrypt(remoteFile)
 		if c.peerInlineMetadata {
 			c.ExternalIPConnected = preferredPeerIP(c.ExternalIPConnected, remoteFile.ExternalIP)
 		}
@@ -3254,6 +3262,11 @@ func (c *Client) updateIfSenderChannelSecured() (err error) {
 			}
 			c.nextReconnectRoom = nextReconnectRoom
 		}
+		senderFeatures := c.senderManifestFeatures()
+		p2pBinding, ok := c.senderP2PSingleEncryptOffer()
+		if ok {
+			senderFeatures = append(senderFeatures, p2pSingleEncryptFeature)
+		}
 		err = c.sendSenderInfo(SenderInfo{
 			FilesToTransfer:        c.FilesToTransfer,
 			EmptyFoldersToTransfer: c.EmptyFoldersToTransfer,
@@ -3266,7 +3279,8 @@ func (c *Client) updateIfSenderChannelSecured() (err error) {
 			HashAlgorithm:          c.Options.HashAlgorithm,
 			ReconnectVersion:       c.reconnectVersion,
 			NextReconnectRoom:      nextReconnectRoom,
-			Features:               c.senderManifestFeatures(),
+			Features:               senderFeatures,
+			P2PChannelBinding:      p2pBinding,
 			BundleLimits:           c.senderBundleLimits(),
 		})
 		if err != nil {
@@ -3385,13 +3399,15 @@ func (c *Client) recipientGetFileReady(finished bool) (err error) {
 	if c.peerInlineMetadata {
 		externalIP = c.advertisedExternalIP()
 	}
+	recvFeatures, p2pBinding := c.activateReceiverP2PSingleEncrypt()
 	bRequest, _ := json.Marshal(RemoteFileRequest{
 		CurrentFileChunkRanges:    c.CurrentFileChunkRanges,
 		FilesToTransferCurrentNum: c.FilesToTransferCurrentNum,
 		MachineID:                 machID,
 		ExternalIP:                externalIP,
 		ReconnectVersion:          c.reconnectVersion,
-		Features:                  []string{perFileCompressionFeature},
+		Features:                  recvFeatures,
+		P2PChannelBinding:         p2pBinding,
 	})
 	c.CurrentFileChunkCount = utils.ChunkRangesCount(
 		c.CurrentFileChunkRanges,
@@ -3776,18 +3792,21 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 			return
 		}
 
-		if c.dataAEAD == nil {
-			attempt.report(fmt.Errorf("data cipher is not initialized"))
-			return
-		}
-		data, err = crypt.DecryptAEADInPlace(data, c.dataAEAD)
-		if err != nil {
-			attempt.report(err)
-			return
+		unit := attempt.bundles.receive.Load()
+		if unit != nil || !c.p2pSingleEncryptActive.Load() {
+			if c.dataAEAD == nil {
+				attempt.report(fmt.Errorf("data cipher is not initialized"))
+				return
+			}
+			data, err = crypt.DecryptAEADInPlace(data, c.dataAEAD)
+			if err != nil {
+				attempt.report(err)
+				return
+			}
 		}
 		c.markStartup("first-decrypted-data-byte")
 		benchmetrics.MarkFirstByte()
-		if unit := attempt.bundles.receive.Load(); unit != nil {
+		if unit != nil {
 			if unit.compressed {
 				data, err = compress.DecompressTo(decompressedBuffer, data, maxDecompressedChunkSize)
 				if err != nil {
@@ -4095,9 +4114,16 @@ func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *req
 				plain := payload[:8+n]
 				var dataToSend []byte
 				var err error
+				singleEncrypt := queue.progress == nil && c.p2pSingleEncryptActive.Load()
 				if queue.compressed {
 					compressedBuffer = compress.CompressTo(compressedBuffer, plain)
-					dataToSend, err = crypt.EncryptAEADTo(encryptedBuffer, compressedBuffer, c.dataAEAD)
+					if singleEncrypt {
+						dataToSend = compressedBuffer
+					} else {
+						dataToSend, err = crypt.EncryptAEADTo(encryptedBuffer, compressedBuffer, c.dataAEAD)
+					}
+				} else if singleEncrypt {
+					dataToSend = plain
 				} else {
 					dataToSend, err = crypt.EncryptAEADTo(encryptedBuffer, plain, c.dataAEAD)
 				}
@@ -4105,7 +4131,9 @@ func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *req
 					attempt.report(err)
 					return
 				}
-				encryptedBuffer = dataToSend
+				if !singleEncrypt {
+					encryptedBuffer = dataToSend
+				}
 				benchmetrics.MarkFirstByte()
 				if err = dataConn.Send(dataToSend); err != nil {
 					if c.ctxErr() == nil {

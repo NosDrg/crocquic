@@ -426,7 +426,7 @@ func BenchmarkConcurrentFourStreamTransfer(b *testing.B) {
 		b.Fatal(err)
 	}
 
-	runFourStream := func(b *testing.B, optimized bool) {
+	runFourStream := func(b *testing.B, optimized bool, singleEncrypt bool) {
 		b.ReportAllocs()
 		b.SetBytes(fileSize)
 
@@ -478,6 +478,10 @@ func BenchmarkConcurrentFourStreamTransfer(b *testing.B) {
 			}
 			if optimized {
 				receiver.setActiveReceiveFile(fwrite, fileSize, chunkCount)
+			}
+			if singleEncrypt {
+				sender.p2pSingleEncryptActive.Store(true)
+				receiver.p2pSingleEncryptActive.Store(true)
 			}
 
 			queue := newRequestedChunkQueue(nil, fileSize, chunkSize, nil)
@@ -573,6 +577,7 @@ func BenchmarkConcurrentFourStreamTransfer(b *testing.B) {
 		}
 	}
 
-	b.Run("legacy-per-chunk-locks", func(b *testing.B) { runFourStream(b, false) })
-	b.Run("optimized-batched-atomic", func(b *testing.B) { runFourStream(b, true) })
+	b.Run("legacy-per-chunk-locks", func(b *testing.B) { runFourStream(b, false, false) })
+	b.Run("aes-gcm-enabled", func(b *testing.B) { runFourStream(b, true, false) })
+	b.Run("p2p-single-encrypt", func(b *testing.B) { runFourStream(b, true, true) })
 }
