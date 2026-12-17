@@ -1,4 +1,4 @@
-FROM golang:1.27.4-alpine AS build
+FROM golang:1.27-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY third_party ./third_party
@@ -12,5 +12,6 @@ COPY --from=build /src/LICENSE /usr/share/licenses/crocquic/LICENSE
 COPY --from=build /src/THIRD_PARTY_LICENSES.txt /usr/share/licenses/crocquic/THIRD_PARTY_LICENSES.txt
 USER 1000:1000
 EXPOSE 9009/udp
+STOPSIGNAL SIGTERM
 ENTRYPOINT ["crocquic"]
 CMD ["relay", "--host", "0.0.0.0", "--port", "9009"]

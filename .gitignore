@@ -58,11 +58,12 @@ dist/
 artifacts/
 **/__pycache__/
 
-received/*
+# Local benchmarks, received files, and cross-compiled binaries
+received/
+bench_logs/
 *.csv
-$null
-bench_logs/*
 *.bin
+*.qlog
+$null
 crocquic-linux
 croc-relay
-*.exe
