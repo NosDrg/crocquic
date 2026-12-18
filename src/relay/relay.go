@@ -24,15 +24,16 @@ import (
 )
 
 type server struct {
-	host         string
-	port         string
-	debugLevel   string
-	banner       string
-	password     string
-	roomPaired   func()
-	roomProtocol func(RoomProtocol)
-	rooms        roomMap
-	started      chan struct{}
+	host              string
+	port              string
+	debugLevel        string
+	congestionControl string
+	banner            string
+	password          string
+	roomPaired        func()
+	roomProtocol      func(RoomProtocol)
+	rooms             roomMap
+	started           chan struct{}
 
 	maxPendingHandshakes          int
 	maxPendingHandshakesPerSource int
@@ -112,6 +113,7 @@ func newDefaultServer() *server {
 	s.roomJoinLimit = DEFAULT_ROOM_JOIN_LIMIT
 	s.joinLimitWindow = DEFAULT_JOIN_LIMIT_WINDOW
 	s.debugLevel = DEFAULT_LOG_LEVEL
+	s.congestionControl = "cubic"
 	s.started = make(chan struct{})
 	// s.stopRoomCleanup = make(chan struct{}) replaced by stop
 	s.stop = newStop(context.Background())
@@ -182,6 +184,24 @@ func (s *server) admitToRoom(room string, c *comm.Comm) roomAdmission {
 		opened: time.Now(),
 	}
 	return result
+}
+
+// WithCongestionControl records the relay's QUIC congestion control algorithm
+// ("cubic" or "bbr") for diagnostics. The underlying QUIC listener must be
+// created with a matching quictransport.Config.CongestionControl.
+func WithCongestionControl(cc string) serverOptsFunc {
+	return func(s *server) error {
+		cc = strings.ToLower(strings.TrimSpace(cc))
+		switch cc {
+		case "", "cubic":
+			s.congestionControl = "cubic"
+		case "bbr":
+			s.congestionControl = "bbr"
+		default:
+			return fmt.Errorf("invalid congestion control %q: expected \"cubic\" or \"bbr\"", cc)
+		}
+		return nil
+	}
 }
 
 // RunWithOptionsAsync asynchronously starts a QUIC stream listener.

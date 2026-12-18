@@ -43,3 +43,5 @@ require (
 )
 
 replace github.com/schollz/progressbar/v3 => ./third_party/progressbar
+
+replace github.com/quic-go/quic-go => ./third_party/quic-go

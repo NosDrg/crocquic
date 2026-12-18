@@ -92,6 +92,7 @@ type Config struct {
 	IncludeLoopback    bool
 	PunchTimeout       time.Duration
 	ObservedCandidates []Candidate
+	CongestionControl  string
 }
 
 func (c Config) effectivePunchTimeout() time.Duration {
@@ -149,18 +150,19 @@ func (b *Bundle) Close() error {
 }
 
 type Listener struct {
-	agent        *ice.Agent
-	cert         tls.Certificate
-	signal       Signal
-	key          []byte
-	offer        string
-	answer       chan Signal
-	punchTimeout time.Duration
-	once         sync.Once
-	mu           sync.Mutex
-	answered     bool
-	closed       bool
-	bundle       *Bundle
+	agent             *ice.Agent
+	cert              tls.Certificate
+	signal            Signal
+	key               []byte
+	offer             string
+	answer            chan Signal
+	punchTimeout      time.Duration
+	congestionControl string
+	once              sync.Once
+	mu                sync.Mutex
+	answered          bool
+	closed            bool
+	bundle            *Bundle
 }
 
 func sign(key []byte, s Signal) (string, error) {
@@ -385,7 +387,7 @@ func Listen(ctx context.Context, key []byte, c Config) (*Listener, error) {
 		_ = a.Close()
 		return nil, e
 	}
-	return &Listener{agent: a, cert: cert, signal: s, key: append([]byte(nil), key...), offer: raw, answer: make(chan Signal, 1), punchTimeout: c.effectivePunchTimeout()}, nil
+	return &Listener{agent: a, cert: cert, signal: s, key: append([]byte(nil), key...), offer: raw, answer: make(chan Signal, 1), punchTimeout: c.effectivePunchTimeout(), congestionControl: c.CongestionControl}, nil
 }
 func (l *Listener) Offer() string { return l.offer }
 func (l *Listener) Answer(raw string) error {
@@ -504,7 +506,7 @@ func (l *Listener) Accept(ctx context.Context) (*Bundle, error) {
 	pc := benchmetrics.WrapPacketConn(&packetConn{Conn: ic})
 	tr := &quic.Transport{Conn: pc}
 
-	ln, e := tr.Listen(pinned(l.cert, answer.Pin, true), quictransport.Options())
+	ln, e := tr.Listen(pinned(l.cert, answer.Pin, true), quictransport.OptionsWithCongestionControl(l.congestionControl))
 	if e != nil {
 		_ = tr.Close()
 		_ = ic.Close()
@@ -614,7 +616,7 @@ func Dial(ctx context.Context, key []byte, raw string, c Config, sendAnswer func
 	pc := benchmetrics.WrapPacketConn(&packetConn{Conn: ic})
 	tr := &quic.Transport{Conn: pc}
 
-	qc, e := tr.Dial(setup, ic.RemoteAddr(), pinned(cert, offer.Pin, false), quictransport.Options())
+	qc, e := tr.Dial(setup, ic.RemoteAddr(), pinned(cert, offer.Pin, false), quictransport.OptionsWithCongestionControl(c.CongestionControl))
 	if e != nil {
 		_ = tr.Close()
 		_ = ic.Close()

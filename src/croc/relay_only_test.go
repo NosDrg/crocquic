@@ -367,3 +367,26 @@ func TestDirectFallbackEmptyCandidatesFailFast(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, sha256.Sum256(payload), sha256.Sum256(got))
 }
+
+func TestCongestionControlOptionValidationAndPlumbing(t *testing.T) {
+	_, err := New(Options{
+		IsSender:          true,
+		SharedSecret:      "cc-invalid-test",
+		OnlyLocal:         true,
+		CongestionControl: "bogus",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid congestion control")
+
+	c, err := New(Options{
+		IsSender:          true,
+		SharedSecret:      "cc-bbr-test",
+		OnlyLocal:         true,
+		CongestionControl: "BBR",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "bbr", c.Options.CongestionControl)
+	qt, ok := c.dataTransport().(*quicDataTransport)
+	require.True(t, ok)
+	assert.Equal(t, "bbr", qt.config.CongestionControl)
+}

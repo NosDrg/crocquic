@@ -39,10 +39,11 @@ func newQUICDataTransport(c *Client, ops Options) *quicDataTransport {
 		}
 	}
 	return &quicDataTransport{client: c, config: directquic.Config{
-		Streams:      n,
-		STUN:         stun,
-		BindIP:       bindIP,
-		PunchTimeout: directquic.DefaultPunchTimeout,
+		Streams:           n,
+		STUN:              stun,
+		BindIP:            bindIP,
+		PunchTimeout:      directquic.DefaultPunchTimeout,
+		CongestionControl: ops.CongestionControl,
 	}}
 }
 func (q *quicDataTransport) Available() bool {

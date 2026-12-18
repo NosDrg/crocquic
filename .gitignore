@@ -67,3 +67,4 @@ bench_logs/
 $null
 crocquic-linux
 croc-relay
+crocquic-*

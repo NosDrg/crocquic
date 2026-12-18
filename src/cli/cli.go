@@ -81,6 +81,7 @@ Keys and receive codes are generated automatically.`
 		&flags.StringFlag{Name: "out", Value: ".", Usage: "output folder"},
 		&flags.StringFlag{Name: "ip", Usage: "sender address if known, e.g. 192.168.1.10:9009"},
 		&flags.StringFlag{Name: "iface", Usage: "pin local discovery and direct P2P to a network interface name"},
+		&flags.StringFlag{Name: "cc", Value: "cubic", Usage: "QUIC congestion control algorithm: cubic or bbr", EnvVars: []string{"CROC_CC"}},
 		&flags.StringFlag{Name: "multicast", Value: "239.255.255.250", Usage: "LAN discovery multicast address"},
 		&flags.StringFlag{Name: "curve", Value: "p256", Usage: "PAKE encryption curve"},
 		&flags.StringFlag{Name: "throttleUpload", Usage: "upload rate limit, e.g. 500k or 10m"},
@@ -130,7 +131,11 @@ Keys and receive codes are generated automatically.`
 		setDebugLevel(c)
 		net.DefaultResolver = quictransport.UDPResolver()
 		models.INTERNAL_DNS = c.Bool("internal-dns")
-		m, err := quictransport.New(c.Context, quictransport.Config{})
+		cc, err := quictransport.NormalizeCongestionControl(c.String("cc"))
+		if err != nil {
+			return err
+		}
+		m, err := quictransport.New(c.Context, quictransport.Config{CongestionControl: cc})
 		if err != nil {
 			return err
 		}
@@ -263,7 +268,11 @@ func baseOptions(c *flags.Context) (croc.Options, error) {
 	if err := loadSettings(c); err != nil {
 		return croc.Options{}, err
 	}
-	o := croc.Options{UseQUIC: true, QUICStreams: 4, QUICStun: "stun:stun.l.google.com:19302", IsSender: false, Debug: c.Bool("debug"), NoPrompt: c.Bool("yes"), RelayAddress: c.String("relay"), RelayAddress6: c.String("relay6"), RelayPassword: determinePass(c), Stdout: c.Bool("stdout"), Ask: c.Bool("ask"), OnlyLocal: c.Bool("local"), RelayOnly: c.Bool("relay-only"), IgnoreStdin: c.Bool("ignore-stdin"), Overwrite: c.Bool("overwrite"), Rename: c.Bool("rename"), Curve: c.String("curve"), HashAlgorithm: "xxhash", NoCompress: c.Bool("no-compress"), MulticastAddress: c.String("multicast"), Quiet: c.Bool("quiet"), DisableClipboard: c.Bool("disable-clipboard"), ExtendedClipboard: c.Bool("extended-clipboard"), NoUpdateCheck: true, P2PSingleEncrypt: c.Bool("p2p-single-encrypt"), Interface: c.String("iface"), ThrottleUpload: c.String("throttleUpload"), IP: c.String("ip"), Transport: croc.TransportAuto}
+	cc, err := quictransport.NormalizeCongestionControl(c.String("cc"))
+	if err != nil {
+		return croc.Options{}, err
+	}
+	o := croc.Options{UseQUIC: true, QUICStreams: 4, QUICStun: "stun:stun.l.google.com:19302", IsSender: false, Debug: c.Bool("debug"), NoPrompt: c.Bool("yes"), RelayAddress: c.String("relay"), RelayAddress6: c.String("relay6"), RelayPassword: determinePass(c), Stdout: c.Bool("stdout"), Ask: c.Bool("ask"), OnlyLocal: c.Bool("local"), RelayOnly: c.Bool("relay-only"), IgnoreStdin: c.Bool("ignore-stdin"), Overwrite: c.Bool("overwrite"), Rename: c.Bool("rename"), Curve: c.String("curve"), HashAlgorithm: "xxhash", NoCompress: c.Bool("no-compress"), MulticastAddress: c.String("multicast"), Quiet: c.Bool("quiet"), DisableClipboard: c.Bool("disable-clipboard"), ExtendedClipboard: c.Bool("extended-clipboard"), NoUpdateCheck: true, P2PSingleEncrypt: c.Bool("p2p-single-encrypt"), Interface: c.String("iface"), CongestionControl: cc, ThrottleUpload: c.String("throttleUpload"), IP: c.String("ip"), Transport: croc.TransportAuto}
 	if o.RelayOnly {
 		if o.OnlyLocal {
 			return croc.Options{}, errors.New("--relay-only cannot be combined with --local")
@@ -506,7 +515,11 @@ func relay(c *flags.Context) error {
 	}
 	benchmetrics.ResetRelay(len(ports) - 1)
 	defer benchmetrics.FlushRelaySession()
-	fmt.Fprintf(os.Stderr, "crocquic %s relay listening on UDP %s (TLS key generated automatically)\n", Version, m.LocalAddr())
+	ccNote := ""
+	if m.CongestionControl() == "bbr" {
+		ccNote = " cc=bbr"
+	}
+	fmt.Fprintf(os.Stderr, "crocquic %s relay listening on UDP %s%s (TLS key generated automatically)\n", Version, m.LocalAddr(), ccNote)
 	sigCtx, stopSignals := signal.NotifyContext(c.Context, syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
 	ctx, cancel := context.WithCancel(sigCtx)
@@ -527,7 +540,7 @@ func relay(c *flags.Context) error {
 			banner = strings.Join(ports[1:], ",")
 		}
 		go func(port, banner string) {
-			result <- relayproto.RunWithOptionsAsync(c.String("host"), port, determinePass(c), relayproto.WithCtx(ctx), relayproto.WithLogLevel(level), relayproto.WithBanner(banner), relayproto.WithFastAdmission(capabilities), relayproto.WithMaxRoomsOpen(c.Int("max-rooms-open")), relayproto.WithMaxPendingHandshakes(c.Int("max-pending-handshakes")), relayproto.WithMaxPendingHandshakesPerSource(c.Int("max-pending-handshakes-per-source")), relayproto.WithFirstMessageTimeout(c.Duration("first-message-timeout")), relayproto.WithHandshakeTimeout(c.Duration("handshake-timeout")), relayproto.WithAdmissionLimits(c.Int("source-join-limit"), c.Int("room-join-limit"), c.Duration("join-limit-window")))
+			result <- relayproto.RunWithOptionsAsync(c.String("host"), port, determinePass(c), relayproto.WithCtx(ctx), relayproto.WithLogLevel(level), relayproto.WithBanner(banner), relayproto.WithCongestionControl(m.CongestionControl()), relayproto.WithFastAdmission(capabilities), relayproto.WithMaxRoomsOpen(c.Int("max-rooms-open")), relayproto.WithMaxPendingHandshakes(c.Int("max-pending-handshakes")), relayproto.WithMaxPendingHandshakesPerSource(c.Int("max-pending-handshakes-per-source")), relayproto.WithFirstMessageTimeout(c.Duration("first-message-timeout")), relayproto.WithHandshakeTimeout(c.Duration("handshake-timeout")), relayproto.WithAdmissionLimits(c.Int("source-join-limit"), c.Int("room-join-limit"), c.Duration("join-limit-window")))
 		}(p, banner)
 	}
 	err = <-result

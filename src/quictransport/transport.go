@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,7 +35,24 @@ const (
 	DefaultMaxConnectionReceiveWindow     = 16 * 1024 * 1024 // 16 MiB
 )
 
-type Config struct{ CAFile, CertFile, KeyFile, ServerName string }
+type Config struct {
+	CAFile, CertFile, KeyFile, ServerName string
+	CongestionControl                     string
+}
+
+// NormalizeCongestionControl validates and normalizes a QUIC congestion control
+// algorithm name ("cubic" or "bbr"; empty defaults to "cubic").
+func NormalizeCongestionControl(value string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "cubic":
+		return "cubic", nil
+	case "bbr":
+		return "bbr", nil
+	default:
+		return "", fmt.Errorf("invalid congestion control %q: expected \"cubic\" or \"bbr\"", value)
+	}
+}
+
 type poolEntry struct {
 	ready     chan struct{}
 	mu        sync.Mutex
@@ -59,6 +77,7 @@ type Manager struct {
 	serverTransport      *quic.Transport
 	serverPacket         net.PacketConn
 	listeners            map[int]*virtualListener
+	congestionControl    string
 	closed               bool
 }
 
@@ -68,7 +87,13 @@ var global struct {
 }
 
 func Options() *quic.Config {
-	return &quic.Config{
+	return OptionsWithCongestionControl("")
+}
+
+// OptionsWithCongestionControl returns crocquic's tuned QUIC configuration
+// with the requested congestion controller ("bbr" or default CUBIC).
+func OptionsWithCongestionControl(cc string) *quic.Config {
+	cfg := &quic.Config{
 		Tracer:                         connectionTracer,
 		HandshakeIdleTimeout:           10 * time.Second,
 		MaxIdleTimeout:                 90 * time.Second,
@@ -81,6 +106,10 @@ func Options() *quic.Config {
 		MaxIncomingUniStreams:          0,
 		Allow0RTT:                      true,
 	}
+	if strings.EqualFold(strings.TrimSpace(cc), "bbr") {
+		cfg.CongestionControl = "bbr"
+	}
+	return cfg
 }
 
 // connectionTracer attaches a lightweight telemetry recorder for benchmetrics
@@ -138,7 +167,20 @@ func (r *benchRecorder) Close() error {
 	return nil
 }
 
+// CongestionControl returns the normalized QUIC congestion control algorithm
+// configured on this manager ("cubic" or "bbr").
+func (m *Manager) CongestionControl() string {
+	if m == nil || m.congestionControl == "" {
+		return "cubic"
+	}
+	return m.congestionControl
+}
+
 func New(ctx context.Context, c Config) (*Manager, error) {
+	cc, err := NormalizeCongestionControl(c.CongestionControl)
+	if err != nil {
+		return nil, err
+	}
 	roots, err := x509.SystemCertPool()
 	if err != nil {
 		roots = x509.NewCertPool()
@@ -160,10 +202,11 @@ func New(ctx context.Context, c Config) (*Manager, error) {
 			NextProtos:         []string{ALPN},
 			ClientSessionCache: tls.NewLRUClientSessionCache(64),
 		},
-		tokenStore: quic.NewLRUTokenStore(64, 4),
-		pools:      map[string]*poolEntry{},
-		routes:     map[string]string{},
-		listeners:  map[int]*virtualListener{},
+		tokenStore:        quic.NewLRUTokenStore(64, 4),
+		pools:             map[string]*poolEntry{},
+		routes:            map[string]string{},
+		listeners:         map[int]*virtualListener{},
+		congestionControl: cc,
 	}
 	m.ctx, m.cancel = context.WithCancel(ctx)
 	// A relay is untrusted. Automatic mode authenticates peers through PAKE,
@@ -267,7 +310,7 @@ func (m *Manager) Dial(ctx context.Context, address string) (net.Conn, error) {
 	}
 	if fresh {
 		cfg := m.clientTLS.Clone()
-		qcfg := Options()
+		qcfg := OptionsWithCongestionControl(m.congestionControl)
 		qcfg.TokenStore = m.tokenStore
 		var remote *net.UDPAddr
 		remote, entry.err = ResolveUDPAddr(ctx, "udp", base)
@@ -373,7 +416,7 @@ func (m *Manager) Bind(address string) error {
 		return e
 	}
 	tr := &quic.Transport{Conn: packet}
-	ln, e := tr.Listen(m.serverTLS, Options())
+	ln, e := tr.Listen(m.serverTLS, OptionsWithCongestionControl(m.congestionControl))
 	if e != nil {
 		_ = tr.Close()
 		_ = packet.Close()

@@ -149,3 +149,48 @@ func TestRelayOnlyCLIFlagValidation(t *testing.T) {
 		t.Fatalf("unexpected --relay-only options: %+v", got)
 	}
 }
+
+func TestCongestionControlCLIFlag(t *testing.T) {
+	t.Setenv("CROC_CONFIG_DIR", t.TempDir())
+	for _, k := range []string{"CROC_RELAY", "CROC_RELAY6", "CROC_PASS", "CROC_CC"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+	oldResolver := net.DefaultResolver
+	t.Cleanup(func() { net.DefaultResolver = oldResolver })
+
+	runBase := func(args ...string) (croc.Options, error) {
+		a := newApp()
+		var got croc.Options
+		a.Action = func(c *flags.Context) error {
+			var err error
+			got, err = baseOptions(c)
+			return err
+		}
+		err := a.RunContext(context.Background(), append([]string{"crocquic"}, args...))
+		return got, err
+	}
+
+	// Default is cubic.
+	got, err := runBase()
+	if err != nil {
+		t.Fatalf("default --cc failed: %v", err)
+	}
+	if got.CongestionControl != "cubic" {
+		t.Fatalf("expected default CongestionControl=cubic, got %q", got.CongestionControl)
+	}
+
+	// Explicit --cc bbr.
+	got, err = runBase("--cc", "bbr")
+	if err != nil {
+		t.Fatalf("--cc bbr failed: %v", err)
+	}
+	if got.CongestionControl != "bbr" {
+		t.Fatalf("expected CongestionControl=bbr, got %q", got.CongestionControl)
+	}
+
+	// Invalid --cc value rejected cleanly.
+	if _, err := runBase("--cc", "bogus"); err == nil || !strings.Contains(err.Error(), "invalid congestion control") {
+		t.Fatalf("expected invalid congestion control error, got %v", err)
+	}
+}

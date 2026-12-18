@@ -138,6 +138,7 @@ type Options struct {
 	NoUpdateCheck     bool
 	P2PSingleEncrypt  bool
 	Interface         string
+	CongestionControl string
 	Transport         TransportMode `json:",omitempty"`
 }
 
@@ -439,6 +440,10 @@ func newClient(ops Options, transport directDataTransport) (c *Client, err error
 	c.startup.start()
 	c.exactHashPending = -1
 	c.exactHashResults = make(map[int]bool)
+	ops.CongestionControl, err = quictransport.NormalizeCongestionControl(ops.CongestionControl)
+	if err != nil {
+		return nil, err
+	}
 	if transport == nil {
 		transport = newQUICDataTransport(c, ops)
 	}
