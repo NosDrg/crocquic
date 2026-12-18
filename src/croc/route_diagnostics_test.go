@@ -2,10 +2,13 @@ package croc
 
 import (
 	"context"
+	"net"
 	"strings"
 	"testing"
 
+	"github.com/schollz/croc/v11/src/comm"
 	"github.com/schollz/croc/v11/src/directquic"
+	"github.com/schollz/croc/v11/src/directtransport"
 	"github.com/schollz/peerdiscovery"
 )
 
@@ -152,5 +155,92 @@ func TestDirectPunchFailureFallsBackToRelayRoute(t *testing.T) {
 	}
 	if _, ok := c.senderP2PSingleEncryptOffer(); ok {
 		t.Fatal("relay fallback must strictly keep AES-GCM enabled")
+	}
+}
+
+func TestDiscoveredRelayAddressesFiltersTunnelIPv6AndPrefersPrivateIPv4LAN(t *testing.T) {
+	discoveries := []peerdiscovery.Discovered{
+		{Address: "2001:0:14c9:d700:381a:107:fecb:a774", Payload: []byte("croc-quic-v1:9009")}, // Teredo
+		{Address: "2002:c000:0201::1", Payload: []byte("croc-quic-v1:9009")},                   // 6to4
+		{Address: "fe80::5efe:192.168.1.10", Payload: []byte("croc-quic-v1:9009")},             // ISATAP
+		{Address: "fe80::1%Wi-Fi", Payload: []byte("croc-quic-v1:9009")},                       // IPv6 link-local
+		{Address: "2405:4802:8000::1", Payload: []byte("croc-quic-v1:9009")},                   // Global IPv6
+		{Address: "192.168.100.250", Payload: []byte("croc-quic-v1:9009")},                     // Private IPv4 LAN
+	}
+
+	got := discoveredRelayAddresses(discoveries, true)
+	want := []string{
+		"192.168.100.250:9009",
+		"[2405:4802:8000::1]:9009",
+		"[fe80::1%Wi-Fi]:9009",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("index %d: got %q, want %q (full=%v)", i, got[i], want[i], got)
+		}
+	}
+}
+
+type stubAddrConn struct {
+	net.Conn
+	localAddr  net.Addr
+	remoteAddr net.Addr
+}
+
+func (s *stubAddrConn) LocalAddr() net.Addr  { return s.localAddr }
+func (s *stubAddrConn) RemoteAddr() net.Addr { return s.remoteAddr }
+
+func TestDirectQUICDisplayAndRouteUseActiveDataChannelOverControlIPv6(t *testing.T) {
+	ctrlA, ctrlB := net.Pipe()
+	defer ctrlA.Close()
+	defer ctrlB.Close()
+	dataA, dataB := net.Pipe()
+	defer dataA.Close()
+	defer dataB.Close()
+
+	ctrlConn := &stubAddrConn{
+		Conn:       ctrlA,
+		localAddr:  &net.UDPAddr{IP: net.ParseIP("2405:4802:8000::10"), Port: 9009},
+		remoteAddr: &net.UDPAddr{IP: net.ParseIP("2405:4802:8000::20"), Port: 54321},
+	}
+	dataConn := &stubAddrConn{
+		Conn:       dataA,
+		localAddr:  &net.UDPAddr{IP: net.ParseIP("192.168.100.250"), Port: 51000},
+		remoteAddr: &net.UDPAddr{IP: net.ParseIP("192.168.100.12"), Port: 52000},
+	}
+
+	c := &Client{
+		Options:             Options{IsSender: true, UseQUIC: true, OnlyLocal: true},
+		ExternalIP:          "2405:4802:8000::10",
+		ExternalIPConnected: "2405:4802:8000::20",
+		conn:                []*comm.Comm{comm.New(ctrlConn), comm.New(dataConn)},
+	}
+	c.selectedDataTransport.Store(selectedTransportDirect)
+	c.direct.bundle = &directDataBundle{
+		stats: func() directtransport.BundleStats {
+			return directtransport.BundleStats{Path: "direct-quic", StreamCount: 4}
+		},
+	}
+
+	tag, notice := c.transferRouteSummary()
+	if tag != "local-lan-ipv4" || notice != "" {
+		t.Fatalf("transferRouteSummary() = (%q, %q), want (\"local-lan-ipv4\", \"\")", tag, notice)
+	}
+	if dir := c.transferDirection(); dir != "192.168.100.250->192.168.100.12" {
+		t.Fatalf("transferDirection() = %q, want \"192.168.100.250->192.168.100.12\"", dir)
+	}
+
+	// Verify receiver direction formatting as well.
+	c.Options.IsSender = false
+	if dir := c.transferDirection(); dir != "192.168.100.250<-192.168.100.12" {
+		t.Fatalf("receiver transferDirection() = %q, want \"192.168.100.250<-192.168.100.12\"", dir)
+	}
+
+	// Verify Teredo is never treated as a public IP in preferredPublicIP.
+	if got := preferredPublicIP("192.168.100.250:9009", []string{"2001:0:14c9:d700:381a:107:fecb:a774"}); got != "192.168.100.250" {
+		t.Fatalf("preferredPublicIP selected Teredo: got %q", got)
 	}
 }

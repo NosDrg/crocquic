@@ -88,3 +88,50 @@ func TestResolveInterfaceByName(t *testing.T) {
 		}
 	}
 }
+
+func TestDisallowedTunnelIPsAndInterfaces(t *testing.T) {
+	disallowed := []string{
+		"2001:0:14c9:d700:381a:107:fecb:a774",
+		"2002:c000:0201::1",
+		"fe80::5efe:192.168.1.10",
+		"fe80::200:5efe:192.168.1.10",
+	}
+	for _, s := range disallowed {
+		if !IsDisallowedTunnelIP(netip.MustParseAddr(s)) {
+			t.Errorf("expected %s to be disallowed", s)
+		}
+	}
+	allowed := []string{
+		"192.168.100.250",
+		"10.0.0.5",
+		"2405:4802:8000::1",
+	}
+	for _, s := range allowed {
+		if IsDisallowedTunnelIP(netip.MustParseAddr(s)) {
+			t.Errorf("expected %s to be allowed", s)
+		}
+	}
+	for _, iface := range []string{"Teredo Tunneling Pseudo-Interface", "Microsoft ISATAP Adapter", "6to4 Adapter", "ip6tnl0", "sit0"} {
+		if !IsDisallowedTunnelInterfaceName(iface) {
+			t.Errorf("expected interface %q to be disallowed", iface)
+		}
+	}
+	for _, iface := range []string{"Wi-Fi", "Ethernet", "eth0", "en0"} {
+		if IsDisallowedTunnelInterfaceName(iface) {
+			t.Errorf("expected interface %q to be allowed", iface)
+		}
+	}
+
+	// Verify localIPsFromAddrs strips Teredo/6to4/ISATAP while keeping IPv4 LAN and Global IPv6.
+	addrs := []net.Addr{
+		&net.IPNet{IP: net.ParseIP("2001:0:14c9:d700:381a:107:fecb:a774"), Mask: net.CIDRMask(64, 128)},
+		&net.IPNet{IP: net.ParseIP("2002:c000:0201::1"), Mask: net.CIDRMask(48, 128)},
+		&net.IPNet{IP: net.ParseIP("fe80::5efe:192.168.1.10"), Mask: net.CIDRMask(64, 128)},
+		&net.IPNet{IP: net.ParseIP("192.168.100.250"), Mask: net.CIDRMask(24, 32)},
+		&net.IPNet{IP: net.ParseIP("2405:4802:8000::1"), Mask: net.CIDRMask(64, 128)},
+	}
+	got := localIPsFromAddrs(addrs)
+	if len(got) != 2 || got[0] != "192.168.100.250" || got[1] != "2405:4802:8000::1" {
+		t.Fatalf("localIPsFromAddrs() = %v, want [192.168.100.250 2405:4802:8000::1]", got)
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/schollz/croc/v11/src/comm"
+	log "github.com/schollz/croc/v11/src/logger"
 	"github.com/schollz/croc/v11/src/models"
 	"github.com/schollz/croc/v11/src/relay"
 	"github.com/schollz/croc/v11/src/utils"
@@ -156,15 +157,28 @@ func discoveredRelayAddresses(discoveries []peerdiscovery.Discovered, quicMode .
 	useQUIC := len(quicMode) > 0 && quicMode[0]
 	prefix := []byte(fileDiscoveryPrefix(useQUIC))
 	type scoredAddr struct {
-		hostPort string
-		rank     int
-		isV4     bool
+		hostPort    string
+		rank        int
+		isPrivateV4 bool
+		isV4        bool
 	}
 	var scored []scoredAddr
 	seen := make(map[string]struct{}, len(discoveries))
 	for _, discovery := range discoveries {
 		if !bytes.HasPrefix(discovery.Payload, prefix) {
 			continue
+		}
+		rank := utils.RankOtherRoutable
+		isPrivateV4 := false
+		isV4 := false
+		if addr, err := netip.ParseAddr(strings.Trim(discovery.Address, "[]")); err == nil {
+			if utils.IsDisallowedTunnelIP(addr) || utils.IsDisallowedTunnelInterfaceName(addr.Zone()) {
+				log.Debugf("ignoring disallowed tunnel discovery peer %s", discovery.Address)
+				continue
+			}
+			rank = utils.RankLocalAddress(addr.Zone(), addr)
+			isPrivateV4 = utils.IsRFC1918IPv4(addr)
+			isV4 = addr.Unmap().Is4()
 		}
 		port := string(bytes.TrimPrefix(discovery.Payload, prefix))
 		if port == "" {
@@ -176,17 +190,22 @@ func discoveredRelayAddresses(discoveries []peerdiscovery.Discovered, quicMode .
 		}
 		seen[hp] = struct{}{}
 
-		rank := utils.RankOtherRoutable
-		isV4 := false
-		if addr, err := netip.ParseAddr(discovery.Address); err == nil {
-			rank = utils.RankLocalAddress(addr.Zone(), addr)
-			isV4 = addr.Unmap().Is4()
-		}
-		scored = append(scored, scoredAddr{hostPort: hp, rank: rank, isV4: isV4})
+		scored = append(scored, scoredAddr{
+			hostPort:    hp,
+			rank:        rank,
+			isPrivateV4: isPrivateV4,
+			isV4:        isV4,
+		})
 	}
 	slices.SortStableFunc(scored, func(a, b scoredAddr) int {
 		if a.rank != b.rank {
 			if a.rank < b.rank {
+				return -1
+			}
+			return 1
+		}
+		if a.isPrivateV4 != b.isPrivateV4 {
+			if a.isPrivateV4 {
 				return -1
 			}
 			return 1

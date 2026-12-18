@@ -14,6 +14,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/netip"
 	"os"
 	"path"
 	"path/filepath"
@@ -592,8 +593,14 @@ func localIPsFromAddrs(addrs []net.Addr) (ips []string) {
 	for _, address := range addrs {
 		// Return every routable interface address. IPv6 link-local addresses are
 		// discovered through multicast instead because dialing them also requires
-		// the receiver's local interface zone.
+		// the receiver's local interface zone. Virtual tunnel IPv6 prefixes
+		// (Teredo, 6to4, ISATAP) are excluded.
 		if ipnet, ok := address.(*net.IPNet); ok && !ipnet.IP.IsLoopback() {
+			if addr, ok := netip.AddrFromSlice(ipnet.IP); ok {
+				if IsDisallowedTunnelIP(addr) {
+					continue
+				}
+			}
 			if ipnet.IP.To4() != nil || (ipnet.IP.To16() != nil && !ipnet.IP.IsLinkLocalUnicast()) {
 				ips = append(ips, ipnet.IP.String())
 			}

@@ -59,6 +59,50 @@ func IsLinkLocalIPv6(addr netip.Addr) bool {
 	return a.Is6() && a.IsLinkLocalUnicast()
 }
 
+// IsDisallowedTunnelIP reports whether addr is a virtual IPv6 transition tunnel
+// address (Teredo 2001:0::/32, 6to4 2002::/16, ISATAP *::0000:5efe:* /
+// *::0200:5efe:*) or an unspecified/multicast address unsuitable for LAN discovery.
+func IsDisallowedTunnelIP(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return true
+	}
+	a := addr.Unmap()
+	if a.IsUnspecified() || a.IsMulticast() {
+		return true
+	}
+	if !a.Is6() {
+		return false
+	}
+	b := a.As16()
+	// Teredo (RFC 4380): 2001:0000::/32
+	if b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00 {
+		return true
+	}
+	// 6to4 (RFC 3056): 2002::/16
+	if b[0] == 0x20 && b[1] == 0x02 {
+		return true
+	}
+	// ISATAP (RFC 5214): embedded 0000:5efe or 0200:5efe (or U/G variants) in IID.
+	if (b[8]&^0x03) == 0x00 && b[9] == 0x00 && b[10] == 0x5e && b[11] == 0xfe {
+		return true
+	}
+	return false
+}
+
+// IsDisallowedTunnelInterfaceName reports whether ifaceName belongs to a known
+// virtual IPv6 transition tunnel adapter (Teredo, ISATAP, 6to4, ip6tnl, sit0).
+func IsDisallowedTunnelInterfaceName(ifaceName string) bool {
+	lower := strings.ToLower(strings.TrimSpace(ifaceName))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "teredo") ||
+		strings.Contains(lower, "isatap") ||
+		strings.Contains(lower, "6to4") ||
+		strings.Contains(lower, "ip6tnl") ||
+		lower == "sit0"
+}
+
 // IsVPNInterfaceName reports whether ifaceName matches common overlay or VPN
 // adapters across Linux, macOS, and Windows.
 func IsVPNInterfaceName(ifaceName string) bool {
@@ -287,6 +331,9 @@ func GetPrioritizedLocalIPs(ifaceFilter string) ([]string, error) {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
+		if IsDisallowedTunnelInterfaceName(iface.Name) {
+			continue
+		}
 		addrs, addrErr := iface.Addrs()
 		if addrErr != nil {
 			continue
@@ -301,8 +348,9 @@ func GetPrioritizedLocalIPs(ifaceFilter string) ([]string, error) {
 				continue
 			}
 			addr = addr.Unmap()
-			// Skip IPv6 link-local addresses in GetLocalIPs (they require receiver zone).
-			if IsLinkLocalIPv6(addr) {
+			// Skip IPv6 link-local addresses in GetLocalIPs (they require receiver zone)
+			// and virtual tunnel IPv6 prefixes (Teredo, 6to4, ISATAP).
+			if IsLinkLocalIPv6(addr) || IsDisallowedTunnelIP(addr) {
 				continue
 			}
 			candidates = append(candidates, LocalAddressCandidate{

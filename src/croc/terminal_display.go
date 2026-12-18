@@ -115,9 +115,9 @@ func (c *Client) peerToPeerDataPath() bool {
 		return c.relayControlRouteIsPeerToPeer(address)
 	case selectedTransportDirect:
 		c.direct.bundleMu.Lock()
-		defer c.direct.bundleMu.Unlock()
 		p := directBundlePath(c.direct.bundle)
-		return p == "direct" || p == "direct-quic"
+		c.direct.bundleMu.Unlock()
+		return p == "" || p == "direct" || p == "direct-quic"
 	default:
 		return false
 	}
@@ -161,8 +161,36 @@ func ClassifyTransferRoute(isDirectP2P bool, peerAddr string, ifaceName string) 
 	return "local-lan-ipv6", ""
 }
 
+// activeDirectDataEndpoints returns the local and remote addresses of the first
+// live data connection (c.conn[1:]) when selectedTransportDirect is active.
+func (c *Client) activeDirectDataEndpoints() (localAddr, remoteAddr string) {
+	if c.selectedDataTransport.Load() != selectedTransportDirect {
+		return "", ""
+	}
+	conns := c.connectionsSnapshot()
+	for i := 1; i < len(conns); i++ {
+		dc := conns[i]
+		if dc == nil || dc.Connection() == nil {
+			continue
+		}
+		if ra := dc.Connection().RemoteAddr(); ra != nil {
+			remoteAddr = ra.String()
+		}
+		if la := dc.Connection().LocalAddr(); la != nil {
+			localAddr = la.String()
+		}
+		if remoteAddr != "" || localAddr != "" {
+			return localAddr, remoteAddr
+		}
+	}
+	return "", ""
+}
+
 func (c *Client) transferRouteSummary() (tag string, notice string) {
-	peerAddr := c.ExternalIPConnected
+	_, peerAddr := c.activeDirectDataEndpoints()
+	if peerAddr == "" {
+		peerAddr = c.ExternalIPConnected
+	}
 	if peerAddr == "" {
 		if conn := c.connection(0); conn != nil && conn.Connection() != nil && conn.Connection().RemoteAddr() != nil {
 			peerAddr = conn.Connection().RemoteAddr().String()
@@ -172,11 +200,18 @@ func (c *Client) transferRouteSummary() (tag string, notice string) {
 }
 
 func (c *Client) transferDirection() string {
+	localAddr, peerAddr := c.activeDirectDataEndpoints()
+	if localAddr == "" {
+		localAddr = c.ExternalIP
+	}
+	if peerAddr == "" {
+		peerAddr = c.ExternalIPConnected
+	}
 	return formatTransferDirection(
 		c.Options.IsSender,
 		c.peerToPeerDataPath(),
-		c.ExternalIP,
-		c.ExternalIPConnected,
+		localAddr,
+		peerAddr,
 	)
 }
 
@@ -209,7 +244,11 @@ func preferredPublicIP(relayObserved string, localAddresses []string) string {
 }
 
 func isPublicIP(address string) bool {
-	ip := net.ParseIP(address)
+	addr, err := netip.ParseAddr(strings.Trim(strings.TrimSpace(address), "[]"))
+	if err != nil || utils.IsDisallowedTunnelIP(addr) {
+		return false
+	}
+	ip := net.ParseIP(addr.Unmap().String())
 	return ip != nil && ip.IsGlobalUnicast() && !ip.IsPrivate()
 }
 
