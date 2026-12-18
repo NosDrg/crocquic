@@ -42,6 +42,7 @@ func newQUICDataTransport(c *Client, ops Options) *quicDataTransport {
 		Streams:           n,
 		STUN:              stun,
 		BindIP:            bindIP,
+		Interface:         ops.Interface,
 		PunchTimeout:      directquic.DefaultPunchTimeout,
 		CongestionControl: ops.CongestionControl,
 	}}

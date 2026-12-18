@@ -20,6 +20,8 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,6 +31,7 @@ import (
 	"github.com/pion/transport/v5/stdnet"
 	quic "github.com/quic-go/quic-go"
 	"github.com/schollz/croc/v11/src/benchmetrics"
+	log "github.com/schollz/croc/v11/src/logger"
 	"github.com/schollz/croc/v11/src/quictransport"
 	"golang.org/x/crypto/hkdf"
 )
@@ -89,6 +92,7 @@ type Config struct {
 	Streams            int
 	STUN               string
 	BindIP             string
+	Interface          string
 	IncludeLoopback    bool
 	PunchTimeout       time.Duration
 	ObservedCandidates []Candidate
@@ -151,6 +155,7 @@ func (b *Bundle) Close() error {
 
 type Listener struct {
 	agent             *ice.Agent
+	udpNet            *udpOnlyNet
 	cert              tls.Certificate
 	signal            Signal
 	key               []byte
@@ -278,27 +283,101 @@ func pinned(cert tls.Certificate, pin string, server bool) *tls.Config {
 	}
 	return cfg
 }
-func agent(ctx context.Context, c Config) (*ice.Agent, Signal, error) {
+func iceCandidateOrderRank(ip net.IP) int {
+	if ip == nil {
+		return 3
+	}
+	if isPrivateIPv4(ip) {
+		return 0
+	}
+	if ip.To4() != nil {
+		return 1
+	}
+	return 2
+}
+
+// prioritizeRemoteHostCandidate adjusts remote host candidate priority so
+// private IPv4 LAN candidates take precedence over Global IPv6 when both are
+// reachable, while keeping IPv6 host candidates above srflx for pure-IPv6 fallback.
+func prioritizeRemoteHostCandidate(c ice.Candidate) ice.Candidate {
+	if c == nil || c.Type() != ice.CandidateTypeHost {
+		return c
+	}
+	ip := net.ParseIP(c.Address())
+	if ip == nil {
+		return c
+	}
+	var desiredPrio uint32
+	switch {
+	case isPrivateIPv4(ip):
+		// Highest host preference (typePref=126, localPref=65535, component=1).
+		desiredPrio = (126 << 24) | (65535 << 8) | 255
+	case ip.To4() != nil:
+		// Public/loopback IPv4 host above IPv6 host.
+		desiredPrio = (126 << 24) | (65000 << 8) | 255
+	default:
+		// IPv6 host below IPv4 host, still well above srflx (100<<24) so
+		// pure-IPv6 paths remain fully functional when IPv4 is unavailable.
+		desiredPrio = (126 << 24) | (32768 << 8) | 255
+	}
+	adjusted, err := ice.NewCandidateHost(&ice.CandidateHostConfig{
+		Network:    c.NetworkType().String(),
+		Address:    c.Address(),
+		Port:       c.Port(),
+		Component:  c.Component(),
+		Priority:   desiredPrio,
+		Foundation: c.Foundation(),
+	})
+	if err != nil || adjusted == nil {
+		return c
+	}
+	return adjusted
+}
+
+func agent(ctx context.Context, c Config) (*ice.Agent, *udpOnlyNet, Signal, error) {
 	var urls []*stun.URI
 	if c.STUN != "" {
 		u, e := stun.ParseURI(c.STUN)
 		if e != nil {
-			return nil, Signal{}, e
+			return nil, nil, Signal{}, e
 		}
 		if u.Scheme != stun.SchemeTypeSTUN || u.Proto != stun.ProtoTypeUDP {
-			return nil, Signal{}, errors.New("STUN must use UDP")
+			return nil, nil, Signal{}, errors.New("STUN must use UDP")
 		}
 		urls = []*stun.URI{u}
 	}
 	timeout := defaultSTUNGatherTimeout
-	cfg := &ice.AgentConfig{Urls: urls, NetworkTypes: []ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}, CandidateTypes: []ice.CandidateType{ice.CandidateTypeHost, ice.CandidateTypeServerReflexive}, IncludeLoopback: c.IncludeLoopback, MulticastDNSMode: ice.MulticastDNSModeDisabled, STUNGatherTimeout: &timeout, DisableActiveTCP: true}
+	cfg := &ice.AgentConfig{
+		Urls:              urls,
+		NetworkTypes:      []ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6},
+		CandidateTypes:    []ice.CandidateType{ice.CandidateTypeHost, ice.CandidateTypeServerReflexive},
+		IncludeLoopback:   c.IncludeLoopback,
+		MulticastDNSMode:  ice.MulticastDNSModeDisabled,
+		STUNGatherTimeout: &timeout,
+		DisableActiveTCP:  true,
+		InterfaceFilter: func(name string) bool {
+			if isDisallowedTunnelInterface(name) {
+				return false
+			}
+			if c.Interface != "" && c.BindIP == "" && !strings.EqualFold(name, c.Interface) {
+				return false
+			}
+			return true
+		},
+		IPFilter: func(ip net.IP) bool {
+			return !isDisallowedTunnelIP(ip)
+		},
+		RemoteIPFilter: func(ip net.IP) bool {
+			return !isDisallowedTunnelIP(ip)
+		},
+	}
 	if c.Network != nil {
 		cfg.Net = c.Network
 	}
 	if c.BindIP != "" {
 		n, err := newExplicitNet(c.BindIP)
 		if err != nil {
-			return nil, Signal{}, err
+			return nil, nil, Signal{}, err
 		}
 		cfg.Net = n
 		if net.ParseIP(c.BindIP).IsLoopback() {
@@ -308,14 +387,15 @@ func agent(ctx context.Context, c Config) (*ice.Agent, Signal, error) {
 	if cfg.Net == nil {
 		n, err := stdnet.NewNet()
 		if err != nil {
-			return nil, Signal{}, fmt.Errorf("enumerating UDP interfaces: %w", err)
+			return nil, nil, Signal{}, fmt.Errorf("enumerating UDP interfaces: %w", err)
 		}
 		cfg.Net = n
 	}
-	cfg.Net = &udpOnlyNet{Net: cfg.Net}
+	udpNet := &udpOnlyNet{Net: cfg.Net}
+	cfg.Net = udpNet
 	a, e := ice.NewAgent(cfg)
 	if e != nil {
-		return nil, Signal{}, e
+		return nil, nil, Signal{}, e
 	}
 	done := make(chan struct{})
 	var once sync.Once
@@ -325,11 +405,11 @@ func agent(ctx context.Context, c Config) (*ice.Agent, Signal, error) {
 		}
 	}); e != nil {
 		_ = a.Close()
-		return nil, Signal{}, e
+		return nil, nil, Signal{}, e
 	}
 	if e = a.GatherCandidates(); e != nil {
 		_ = a.Close()
-		return nil, Signal{}, e
+		return nil, nil, Signal{}, e
 	}
 	gatherWait := min(time.Second, c.effectivePunchTimeout())
 	timer := time.NewTimer(gatherWait)
@@ -339,34 +419,56 @@ func agent(ctx context.Context, c Config) (*ice.Agent, Signal, error) {
 	case <-timer.C:
 	case <-ctx.Done():
 		_ = a.Close()
-		return nil, Signal{}, ctx.Err()
+		return nil, nil, Signal{}, ctx.Err()
 	}
 	u, p, e := a.GetLocalUserCredentials()
 	if e != nil {
 		_ = a.Close()
-		return nil, Signal{}, e
+		return nil, nil, Signal{}, e
 	}
 	cs, e := a.GetLocalCandidates()
 	if e != nil {
 		_ = a.Close()
-		return nil, Signal{}, e
+		return nil, nil, Signal{}, e
 	}
+	slices.SortStableFunc(cs, func(a, b ice.Candidate) int {
+		ra := iceCandidateOrderRank(net.ParseIP(a.Address()))
+		rb := iceCandidateOrderRank(net.ParseIP(b.Address()))
+		if ra != rb {
+			return ra - rb
+		}
+		return 0
+	})
 	s := Signal{Version: 1, Ufrag: u, Password: p, Streams: c.Streams}
 	for _, candidate := range cs {
 		if len(s.Candidates) == 64 {
 			break
 		}
+		if ip := net.ParseIP(candidate.Address()); isDisallowedTunnelIP(ip) {
+			log.Debugf("directquic: omitting disallowed local tunnel candidate %s", candidate.Address())
+			continue
+		}
 		s.Candidates = append(s.Candidates, candidate.Marshal())
 	}
 	if len(c.ObservedCandidates) > 0 {
 		if err := ValidateCandidates(c.ObservedCandidates); err == nil {
-			s.ObservedCandidates = append([]Candidate(nil), c.ObservedCandidates...)
+			for _, oc := range c.ObservedCandidates {
+				host, _, splitErr := net.SplitHostPort(oc.Addr)
+				if splitErr != nil {
+					continue
+				}
+				if ip := net.ParseIP(strings.Trim(host, "[]")); isDisallowedTunnelIP(ip) {
+					log.Debugf("directquic: omitting disallowed observed tunnel candidate %s", oc.Addr)
+					continue
+				}
+				s.ObservedCandidates = append(s.ObservedCandidates, oc)
+			}
 		}
 	}
-	return a, s, nil
+	return a, udpNet, s, nil
 }
 func Listen(ctx context.Context, key []byte, c Config) (*Listener, error) {
-	a, s, e := agent(ctx, c)
+	a, udpNet, s, e := agent(ctx, c)
 	if e != nil {
 		return nil, e
 	}
@@ -387,7 +489,7 @@ func Listen(ctx context.Context, key []byte, c Config) (*Listener, error) {
 		_ = a.Close()
 		return nil, e
 	}
-	return &Listener{agent: a, cert: cert, signal: s, key: append([]byte(nil), key...), offer: raw, answer: make(chan Signal, 1), punchTimeout: c.effectivePunchTimeout(), congestionControl: c.CongestionControl}, nil
+	return &Listener{agent: a, udpNet: udpNet, cert: cert, signal: s, key: append([]byte(nil), key...), offer: raw, answer: make(chan Signal, 1), punchTimeout: c.effectivePunchTimeout(), congestionControl: c.CongestionControl}, nil
 }
 func (l *Listener) Offer() string { return l.offer }
 func (l *Listener) Answer(raw string) error {
@@ -412,14 +514,31 @@ func (l *Listener) Answer(raw string) error {
 }
 func addCandidates(a *ice.Agent, s Signal) (int, error) {
 	seen := make(map[string]struct{}, len(s.Candidates)+len(s.ObservedCandidates))
-	added := 0
+	parsed := make([]ice.Candidate, 0, len(s.Candidates))
 	for _, raw := range s.Candidates {
 		c, e := ice.UnmarshalCandidate(raw)
 		if e != nil {
-			return added, e
+			return 0, e
 		}
+		ip := net.ParseIP(c.Address())
+		if isDisallowedTunnelIP(ip) {
+			log.Debugf("directquic: dropping disallowed tunnel remote candidate %s:%d", c.Address(), c.Port())
+			continue
+		}
+		parsed = append(parsed, prioritizeRemoteHostCandidate(c))
+	}
+	slices.SortStableFunc(parsed, func(a, b ice.Candidate) int {
+		ra := iceCandidateOrderRank(net.ParseIP(a.Address()))
+		rb := iceCandidateOrderRank(net.ParseIP(b.Address()))
+		if ra != rb {
+			return ra - rb
+		}
+		return 0
+	})
+	added := 0
+	for _, c := range parsed {
 		seen[net.JoinHostPort(c.Address(), fmt.Sprintf("%d", c.Port()))] = struct{}{}
-		if e = a.AddRemoteCandidate(c); e != nil {
+		if e := a.AddRemoteCandidate(c); e != nil {
 			return added, e
 		}
 		added++
@@ -430,6 +549,11 @@ func addCandidates(a *ice.Agent, s Signal) (int, error) {
 		}
 		host, portStr, err := net.SplitHostPort(oc.Addr)
 		if err != nil {
+			continue
+		}
+		ip := net.ParseIP(strings.Trim(host, "[]"))
+		if isDisallowedTunnelIP(ip) {
+			log.Debugf("directquic: dropping disallowed tunnel observed candidate %s", oc.Addr)
 			continue
 		}
 		var port int
@@ -447,9 +571,12 @@ func addCandidates(a *ice.Agent, s Signal) (int, error) {
 				Component: 1,
 				Priority:  uint32(max(oc.Priority, 1)),
 			})
+			if candErr == nil && cand != nil {
+				cand = prioritizeRemoteHostCandidate(cand)
+			}
 		case CandidateSrflx:
 			relAddr := "0.0.0.0"
-			if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+			if ip != nil && ip.To4() == nil {
 				relAddr = "::"
 			}
 			cand, candErr = ice.NewCandidateServerReflexive(&ice.CandidateServerReflexiveConfig{
@@ -503,7 +630,7 @@ func (l *Listener) Accept(ctx context.Context) (*Bundle, error) {
 		return nil, PunchError{Reason: ClassifyPunchFailure(e), Err: e}
 	}
 
-	pc := benchmetrics.WrapPacketConn(&packetConn{Conn: ic})
+	pc := benchmetrics.WrapPacketConn(&packetConn{Conn: ic, udpNet: l.udpNet})
 	tr := &quic.Transport{Conn: pc}
 
 	ln, e := tr.Listen(pinned(l.cert, answer.Pin, true), quictransport.OptionsWithCongestionControl(l.congestionControl))
@@ -573,7 +700,7 @@ func Dial(ctx context.Context, key []byte, raw string, c Config, sendAnswer func
 		return nil, PunchError{Reason: PunchReasonUnreachable, Err: errors.New("remote peer advertised no viable direct UDP candidates")}
 	}
 	c.Streams = offer.Streams
-	a, answer, e := agent(ctx, c)
+	a, udpNet, answer, e := agent(ctx, c)
 	if e != nil {
 		return nil, e
 	}
@@ -613,7 +740,7 @@ func Dial(ctx context.Context, key []byte, raw string, c Config, sendAnswer func
 		return nil, PunchError{Reason: ClassifyPunchFailure(e), Err: e}
 	}
 
-	pc := benchmetrics.WrapPacketConn(&packetConn{Conn: ic})
+	pc := benchmetrics.WrapPacketConn(&packetConn{Conn: ic, udpNet: udpNet})
 	tr := &quic.Transport{Conn: pc}
 
 	qc, e := tr.Dial(setup, ic.RemoteAddr(), pinned(cert, offer.Pin, false), quictransport.OptionsWithCongestionControl(c.CongestionControl))
@@ -649,7 +776,10 @@ func classify(e error) error {
 }
 
 // ICE.Conn reads exactly one application datagram. ICE owns raw-socket reads.
-type packetConn struct{ *ice.Conn }
+type packetConn struct {
+	*ice.Conn
+	udpNet *udpOnlyNet
+}
 
 func (p *packetConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	n, e := p.Conn.Read(b)
@@ -661,6 +791,22 @@ func (p *packetConn) WriteTo(b []byte, a net.Addr) (int, error) {
 	}
 	return p.Conn.Write(b)
 }
+func (p *packetConn) SetReadBuffer(bytes int) error {
+	if p.udpNet != nil {
+		return p.udpNet.setReadBuffer(bytes)
+	}
+	return nil
+}
+func (p *packetConn) SetWriteBuffer(bytes int) error {
+	if p.udpNet != nil {
+		return p.udpNet.setWriteBuffer(bytes)
+	}
+	return nil
+}
 
 // Keep the packet abstraction explicit; no stream framing is added below QUIC.
 var _ net.PacketConn = (*packetConn)(nil)
+var _ interface {
+	SetReadBuffer(int) error
+	SetWriteBuffer(int) error
+} = (*packetConn)(nil)

@@ -34,6 +34,74 @@ type Candidate struct {
 	Iface    string        `json:"iface,omitempty"`
 }
 
+// isDisallowedTunnelIP reports whether ip is a virtual tunnel IPv6 address
+// (Teredo 2001:0::/32, 6to4 2002::/16, ISATAP *::0000:5efe:* / *::0200:5efe:*)
+// or a non-routable IPv6 documentation/benchmark/discard/multicast/unspecified
+// address that should never be selected for direct P2P QUIC.
+func isDisallowedTunnelIP(ip net.IP) bool {
+	if ip == nil || ip.IsUnspecified() || ip.IsMulticast() {
+		return true
+	}
+	if ip.To4() != nil {
+		return false
+	}
+	ip16 := ip.To16()
+	if ip16 == nil {
+		return true
+	}
+	// Teredo (RFC 4380): 2001:0000::/32
+	if ip16[0] == 0x20 && ip16[1] == 0x01 && ip16[2] == 0x00 && ip16[3] == 0x00 {
+		return true
+	}
+	// 6to4 (RFC 3056): 2002::/16
+	if ip16[0] == 0x20 && ip16[1] == 0x02 {
+		return true
+	}
+	// ISATAP (RFC 5214): embedded 0000:5efe or 0200:5efe (or U/G variants) in IID.
+	if (ip16[8]&^0x03) == 0x00 && ip16[9] == 0x00 && ip16[10] == 0x5e && ip16[11] == 0xfe {
+		return true
+	}
+	// IPv6 Documentation (RFC 3849): 2001:db8::/32
+	if ip16[0] == 0x20 && ip16[1] == 0x01 && ip16[2] == 0x0d && ip16[3] == 0xb8 {
+		return true
+	}
+	// IPv6 Benchmarking (RFC 5180): 2001:2::/48
+	if ip16[0] == 0x20 && ip16[1] == 0x01 && ip16[2] == 0x00 && ip16[3] == 0x02 && ip16[4] == 0x00 && ip16[5] == 0x00 {
+		return true
+	}
+	// IPv6 Discard-Only (RFC 6666): 100::/64
+	if ip16[0] == 0x01 && ip16[1] == 0x00 && ip16[2] == 0x00 && ip16[3] == 0x00 &&
+		ip16[4] == 0x00 && ip16[5] == 0x00 && ip16[6] == 0x00 && ip16[7] == 0x00 {
+		return true
+	}
+	return false
+}
+
+// isDisallowedTunnelInterface reports whether a network interface name belongs
+// to a known virtual IPv6 transition tunnel adapter (Teredo, ISATAP, 6to4).
+func isDisallowedTunnelInterface(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "teredo") ||
+		strings.Contains(lower, "isatap") ||
+		strings.Contains(lower, "6to4") ||
+		strings.Contains(lower, "ip6tnl") ||
+		lower == "sit0"
+}
+
+// isPrivateIPv4 reports whether ip is an RFC 1918 private IPv4 LAN address.
+func isPrivateIPv4(ip net.IP) bool {
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+	return ip4[0] == 10 ||
+		(ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31) ||
+		(ip4[0] == 192 && ip4[1] == 168)
+}
+
 // candidatePriority maps interface rank and candidate type into a deterministic
 // priority score (higher value = preferred candidate, matching ICE convention).
 func candidatePriority(cType CandidateType, rank int, isV4 bool) int {
@@ -82,11 +150,11 @@ func GatherCandidates(localCandidates []utils.LocalAddressCandidate, localPort i
 
 	if localPort >= 1 && localPort <= 65535 {
 		for _, lc := range localCandidates {
-			if !lc.Addr.IsValid() {
+			if !lc.Addr.IsValid() || isDisallowedTunnelInterface(lc.Interface) {
 				continue
 			}
 			a := lc.Addr.Unmap()
-			if a.IsUnspecified() || a.IsMulticast() {
+			if a.IsUnspecified() || a.IsMulticast() || isDisallowedTunnelIP(net.IP(a.AsSlice())) {
 				continue
 			}
 			if a.IsLoopback() && !includeLoopback {
@@ -94,10 +162,16 @@ func GatherCandidates(localCandidates []utils.LocalAddressCandidate, localPort i
 			}
 			rank := utils.RankLocalAddress(lc.Interface, a)
 			hp := net.JoinHostPort(a.String(), strconv.Itoa(localPort))
+			prio := candidatePriority(CandidateHost, rank, a.Is4())
+			if a.Is4() && a.IsPrivate() && prio < 800 {
+				// Ensure private IPv4 LAN addresses rank above generic Global IPv6
+				// even when the interface name is unrecognized.
+				prio += 150
+			}
 			addCandidate(Candidate{
 				Type:     CandidateHost,
 				Addr:     hp,
-				Priority: candidatePriority(CandidateHost, rank, a.Is4()),
+				Priority: prio,
 				Iface:    lc.Interface,
 			})
 		}
@@ -117,7 +191,7 @@ func GatherCandidates(localCandidates []utils.LocalAddressCandidate, localPort i
 			continue
 		}
 		a = a.Unmap()
-		if a.IsUnspecified() || a.IsMulticast() || utils.IsLinkLocalIPv6(a) {
+		if a.IsUnspecified() || a.IsMulticast() || utils.IsLinkLocalIPv6(a) || isDisallowedTunnelIP(net.IP(a.AsSlice())) {
 			continue
 		}
 		if a.IsLoopback() && !includeLoopback {
