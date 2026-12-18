@@ -236,7 +236,7 @@ func (c *Client) pakeFeatures() []string {
 }
 
 func (c *Client) localDirectSupported() bool {
-	if c.Options.Transport == TransportRelay || (c.Options.OnlyLocal && !c.Options.UseQUIC) || !c.dataTransport().Available() {
+	if c.Options.RelayOnly || c.Options.Transport == TransportRelay || (c.Options.OnlyLocal && !c.Options.UseQUIC) || !c.dataTransport().Available() {
 		return false
 	}
 	if !c.Options.IsSender || c.Options.Transport == TransportDirect {
@@ -304,7 +304,7 @@ func (c *Client) listenDirectData(ctx context.Context) (directDataListener, erro
 func (c *Client) startDirectPreparation() {
 	dataTransport := c.dataTransport()
 	transport, ok := dataTransport.(directPreparingTransport)
-	if !ok || !dataTransport.Available() || c.Options.Transport == TransportRelay || c.Options.OnlyLocal {
+	if !ok || !dataTransport.Available() || c.Options.RelayOnly || c.Options.Transport == TransportRelay || c.Options.OnlyLocal {
 		return
 	}
 	if c.Options.Transport == TransportAuto && c.direct.transferBytes.Load() < autoDirectThresholdBytes {
@@ -686,6 +686,10 @@ func (c *Client) processDirectOffer(m message.Message, attempt *transferAttemptS
 	}()
 	if c.Options.IsSender {
 		return errors.New("sender rejected a Direct offer from the receiver")
+	}
+	if c.Options.RelayOnly && c.directFallbackAllowed() {
+		log.Infof("QUIC --relay-only active; declining direct P2P offer immediately")
+		return attempt.sendDirectStatus(c.connection(0), c.Key, directStatusFallback)
 	}
 	if !c.localDirectSupported() || !c.direct.peerCapable {
 		return errors.New("Direct offer received without negotiated Direct mode")

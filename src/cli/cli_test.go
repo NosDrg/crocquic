@@ -113,3 +113,39 @@ func TestProductionSourceHasNoStreamSocketOrHTTPBackend(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRelayOnlyCLIFlagValidation(t *testing.T) {
+	t.Setenv("CROC_CONFIG_DIR", t.TempDir())
+	for _, k := range []string{"CROC_RELAY", "CROC_RELAY6", "CROC_PASS"} {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+	oldResolver := net.DefaultResolver
+	t.Cleanup(func() { net.DefaultResolver = oldResolver })
+
+	runBase := func(args ...string) (croc.Options, error) {
+		a := newApp()
+		var got croc.Options
+		a.Action = func(c *flags.Context) error {
+			var err error
+			got, err = baseOptions(c)
+			return err
+		}
+		err := a.RunContext(context.Background(), append([]string{"crocquic"}, args...))
+		return got, err
+	}
+
+	if _, err := runBase("--relay-only", "--local", "--relay", "127.0.0.1:9009"); err == nil || !strings.Contains(err.Error(), "--relay-only") {
+		t.Fatalf("expected --relay-only + --local error, got %v", err)
+	}
+	if _, err := runBase("--relay-only"); err == nil || !strings.Contains(err.Error(), "--relay") {
+		t.Fatalf("expected missing relay error for --relay-only, got %v", err)
+	}
+	got, err := runBase("--relay-only", "--relay", "127.0.0.1:9009")
+	if err != nil {
+		t.Fatalf("unexpected error for valid --relay-only: %v", err)
+	}
+	if !got.RelayOnly || !got.DisableLocal || got.OnlyLocal || got.QUICStun != "" {
+		t.Fatalf("unexpected --relay-only options: %+v", got)
+	}
+}

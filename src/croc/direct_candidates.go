@@ -13,6 +13,9 @@ import (
 // --iface) plus any relay-observed reflexive (srflx) IP:Port for encrypted
 // exchange inside SenderInfo and RemoteFileRequest.
 func (c *Client) gatherDirectCandidates() []directquic.Candidate {
+	if c.Options.RelayOnly {
+		return nil
+	}
 	localPort := 0
 	if c.localRelayPort != "" {
 		if p, err := strconv.Atoi(c.localRelayPort); err == nil {

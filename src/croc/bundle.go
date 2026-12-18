@@ -360,6 +360,13 @@ func (c *Client) requestNextBundleUnit() error {
 				c.numberOfTransferredFiles++
 				continue
 			}
+			pending, err := c.prepareChunkResume(index, file)
+			if err != nil {
+				return err
+			}
+			if pending {
+				return nil
+			}
 			c.FilesToTransferCurrentNum = index
 			c.numberOfTransferredFiles++
 			return c.recipientGetFileReady(false)

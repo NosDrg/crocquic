@@ -40,7 +40,11 @@ const (
 	// DefaultPunchTimeout bounds the direct ICE connectivity-check and QUIC
 	// handshake window so symmetric NAT or firewalled paths fall back to relay
 	// quickly without stalling transfers.
-	DefaultPunchTimeout = 3 * time.Second
+	DefaultPunchTimeout = 1800 * time.Millisecond
+
+	// defaultSTUNGatherTimeout caps UDP STUN reflexive candidate gathering so
+	// unreachable STUN servers cannot add multi-second fallback stalls.
+	defaultSTUNGatherTimeout = 800 * time.Millisecond
 
 	PunchReasonTimeoutSymmetricNAT = "timeout/symmetric-nat"
 	PunchReasonUnreachable         = "unreachable"
@@ -284,7 +288,7 @@ func agent(ctx context.Context, c Config) (*ice.Agent, Signal, error) {
 		}
 		urls = []*stun.URI{u}
 	}
-	timeout := 2 * time.Second
+	timeout := defaultSTUNGatherTimeout
 	cfg := &ice.AgentConfig{Urls: urls, NetworkTypes: []ice.NetworkType{ice.NetworkTypeUDP4, ice.NetworkTypeUDP6}, CandidateTypes: []ice.CandidateType{ice.CandidateTypeHost, ice.CandidateTypeServerReflexive}, IncludeLoopback: c.IncludeLoopback, MulticastDNSMode: ice.MulticastDNSModeDisabled, STUNGatherTimeout: &timeout, DisableActiveTCP: true}
 	if c.Network != nil {
 		cfg.Net = c.Network
@@ -325,7 +329,8 @@ func agent(ctx context.Context, c Config) (*ice.Agent, Signal, error) {
 		_ = a.Close()
 		return nil, Signal{}, e
 	}
-	timer := time.NewTimer(2500 * time.Millisecond)
+	gatherWait := min(time.Second, c.effectivePunchTimeout())
+	timer := time.NewTimer(gatherWait)
 	defer timer.Stop()
 	select {
 	case <-done:
@@ -403,17 +408,19 @@ func (l *Listener) Answer(raw string) error {
 	l.answer <- s
 	return nil
 }
-func addCandidates(a *ice.Agent, s Signal) error {
+func addCandidates(a *ice.Agent, s Signal) (int, error) {
 	seen := make(map[string]struct{}, len(s.Candidates)+len(s.ObservedCandidates))
+	added := 0
 	for _, raw := range s.Candidates {
 		c, e := ice.UnmarshalCandidate(raw)
 		if e != nil {
-			return e
+			return added, e
 		}
 		seen[net.JoinHostPort(c.Address(), fmt.Sprintf("%d", c.Port()))] = struct{}{}
 		if e = a.AddRemoteCandidate(c); e != nil {
-			return e
+			return added, e
 		}
+		added++
 	}
 	for _, oc := range s.ObservedCandidates {
 		if _, dup := seen[oc.Addr]; dup {
@@ -460,10 +467,11 @@ func addCandidates(a *ice.Agent, s Signal) error {
 		}
 		seen[oc.Addr] = struct{}{}
 		if err := a.AddRemoteCandidate(cand); err != nil {
-			return err
+			return added, err
 		}
+		added++
 	}
-	return nil
+	return added, nil
 }
 func (l *Listener) Accept(ctx context.Context) (*Bundle, error) {
 	timeout := l.punchTimeout
@@ -478,8 +486,12 @@ func (l *Listener) Accept(ctx context.Context) (*Bundle, error) {
 	case <-setup.Done():
 		return nil, PunchError{Reason: ClassifyPunchFailure(setup.Err()), Err: setup.Err()}
 	}
-	if e := addCandidates(l.agent, answer); e != nil {
+	added, e := addCandidates(l.agent, answer)
+	if e != nil {
 		return nil, e
+	}
+	if added == 0 {
+		return nil, PunchError{Reason: PunchReasonUnreachable, Err: errors.New("no viable remote direct UDP candidates")}
 	}
 	ic, e := l.agent.Dial(setup, answer.Ufrag, answer.Password)
 	if e != nil {
@@ -555,6 +567,9 @@ func Dial(ctx context.Context, key []byte, raw string, c Config, sendAnswer func
 	if e != nil {
 		return nil, e
 	}
+	if len(offer.Candidates) == 0 && len(offer.ObservedCandidates) == 0 {
+		return nil, PunchError{Reason: PunchReasonUnreachable, Err: errors.New("remote peer advertised no viable direct UDP candidates")}
+	}
 	c.Streams = offer.Streams
 	a, answer, e := agent(ctx, c)
 	if e != nil {
@@ -576,8 +591,12 @@ func Dial(ctx context.Context, key []byte, raw string, c Config, sendAnswer func
 	if e != nil {
 		return nil, e
 	}
-	if e = addCandidates(a, offer); e != nil {
+	added, e := addCandidates(a, offer)
+	if e != nil {
 		return nil, e
+	}
+	if added == 0 {
+		return nil, PunchError{Reason: PunchReasonUnreachable, Err: errors.New("no viable remote direct UDP candidates")}
 	}
 	if e = sendAnswer(encoded); e != nil {
 		return nil, e

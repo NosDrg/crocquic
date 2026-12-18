@@ -29,7 +29,7 @@ func newQUICDataTransport(c *Client, ops Options) *quicDataTransport {
 		n = 4
 	}
 	stun := ops.QUICStun
-	if ops.OnlyLocal {
+	if ops.OnlyLocal || ops.RelayOnly {
 		stun = ""
 	}
 	bindIP := ops.QUICBindIP
@@ -45,7 +45,9 @@ func newQUICDataTransport(c *Client, ops Options) *quicDataTransport {
 		PunchTimeout: directquic.DefaultPunchTimeout,
 	}}
 }
-func (q *quicDataTransport) Available() bool { return true }
+func (q *quicDataTransport) Available() bool {
+	return q.client == nil || !q.client.Options.RelayOnly
+}
 func (q *quicDataTransport) configWithCandidates() directquic.Config {
 	cfg := q.config
 	if q.client != nil {
@@ -64,6 +66,9 @@ func (q *quicDataTransport) configWithCandidates() directquic.Config {
 	return cfg
 }
 func (q *quicDataTransport) Listen(ctx context.Context, key []byte, events directtransport.PathEvent) (directDataListener, error) {
+	if q.client != nil && q.client.Options.RelayOnly {
+		return nil, directquic.PunchError{Reason: directquic.PunchReasonPeerUnsupported, Err: errors.New("direct P2P disabled by --relay-only")}
+	}
 	l, e := directquic.Listen(ctx, key, q.configWithCandidates())
 	if e != nil {
 		return nil, e
@@ -78,6 +83,9 @@ func (q *quicDataTransport) ValidateOffer(raw string, key []byte) error {
 	return e
 }
 func (q *quicDataTransport) Dial(ctx context.Context, raw string, key []byte, events directtransport.PathEvent) (*directDataBundle, error) {
+	if q.client != nil && q.client.Options.RelayOnly {
+		return nil, directquic.PunchError{Reason: directquic.PunchReasonPeerUnsupported, Err: errors.New("direct P2P disabled by --relay-only")}
+	}
 	b, e := directquic.Dial(ctx, key, raw, q.configWithCandidates(), func(answer string) error {
 		return message.Send(q.client.connection(0), key, message.Message{Type: message.TypeQUICAnswer, Message: answer})
 	})

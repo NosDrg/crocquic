@@ -63,6 +63,7 @@ Keys and receive codes are generated automatically.`
 		&flags.BoolFlag{Name: "p2p-single-encrypt", Usage: "skip redundant app-layer AES-GCM on channel-bound direct P2P QUIC"},
 		&flags.BoolFlag{Name: "ask", Usage: "prompt both sender and recipient"},
 		&flags.BoolFlag{Name: "local", Usage: "use local connections only"},
+		&flags.BoolFlag{Name: "relay-only", Usage: "force QUIC relay only (skip local discovery and direct P2P)"},
 		&flags.BoolFlag{Name: "ignore-stdin", Usage: "ignore piped stdin"},
 		&flags.BoolFlag{Name: "overwrite", Usage: "do not prompt to overwrite or resume"},
 		&flags.BoolFlag{Name: "rename", Usage: "receive existing filenames under a new name"},
@@ -262,7 +263,17 @@ func baseOptions(c *flags.Context) (croc.Options, error) {
 	if err := loadSettings(c); err != nil {
 		return croc.Options{}, err
 	}
-	o := croc.Options{UseQUIC: true, QUICStreams: 4, QUICStun: "stun:stun.l.google.com:19302", IsSender: false, Debug: c.Bool("debug"), NoPrompt: c.Bool("yes"), RelayAddress: c.String("relay"), RelayAddress6: c.String("relay6"), RelayPassword: determinePass(c), Stdout: c.Bool("stdout"), Ask: c.Bool("ask"), OnlyLocal: c.Bool("local"), IgnoreStdin: c.Bool("ignore-stdin"), Overwrite: c.Bool("overwrite"), Rename: c.Bool("rename"), Curve: c.String("curve"), HashAlgorithm: "xxhash", NoCompress: c.Bool("no-compress"), MulticastAddress: c.String("multicast"), Quiet: c.Bool("quiet"), DisableClipboard: c.Bool("disable-clipboard"), ExtendedClipboard: c.Bool("extended-clipboard"), NoUpdateCheck: true, P2PSingleEncrypt: c.Bool("p2p-single-encrypt"), Interface: c.String("iface"), ThrottleUpload: c.String("throttleUpload"), IP: c.String("ip"), Transport: croc.TransportAuto}
+	o := croc.Options{UseQUIC: true, QUICStreams: 4, QUICStun: "stun:stun.l.google.com:19302", IsSender: false, Debug: c.Bool("debug"), NoPrompt: c.Bool("yes"), RelayAddress: c.String("relay"), RelayAddress6: c.String("relay6"), RelayPassword: determinePass(c), Stdout: c.Bool("stdout"), Ask: c.Bool("ask"), OnlyLocal: c.Bool("local"), RelayOnly: c.Bool("relay-only"), IgnoreStdin: c.Bool("ignore-stdin"), Overwrite: c.Bool("overwrite"), Rename: c.Bool("rename"), Curve: c.String("curve"), HashAlgorithm: "xxhash", NoCompress: c.Bool("no-compress"), MulticastAddress: c.String("multicast"), Quiet: c.Bool("quiet"), DisableClipboard: c.Bool("disable-clipboard"), ExtendedClipboard: c.Bool("extended-clipboard"), NoUpdateCheck: true, P2PSingleEncrypt: c.Bool("p2p-single-encrypt"), Interface: c.String("iface"), ThrottleUpload: c.String("throttleUpload"), IP: c.String("ip"), Transport: croc.TransportAuto}
+	if o.RelayOnly {
+		if o.OnlyLocal {
+			return croc.Options{}, errors.New("--relay-only cannot be combined with --local")
+		}
+		if o.RelayAddress == "" && o.RelayAddress6 == "" {
+			return croc.Options{}, errors.New("--relay-only requires a configured --relay or --relay6 (or CROC_RELAY)")
+		}
+		o.DisableLocal = true
+		o.QUICStun = ""
+	}
 	if o.OnlyLocal {
 		o.RelayAddress = ""
 		o.RelayAddress6 = ""
@@ -296,7 +307,10 @@ func send(c *flags.Context) error {
 	if err != nil {
 		return err
 	}
-	o.DisableLocal = c.Bool("no-local")
+	o.DisableLocal = c.Bool("no-local") || o.RelayOnly
+	if o.RelayOnly && o.Transport == croc.TransportDirect {
+		return errors.New("--relay-only cannot be combined with --transport direct")
+	}
 	if o.DisableLocal && o.OnlyLocal {
 		return errors.New("--no-local needs a configured --relay")
 	}

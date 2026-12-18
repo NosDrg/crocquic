@@ -115,6 +115,7 @@ type Options struct {
 	NoMultiplexing    bool
 	DisableLocal      bool
 	OnlyLocal         bool
+	RelayOnly         bool
 	IgnoreStdin       bool
 	Ask               bool
 	SendingText       bool
@@ -232,6 +233,7 @@ type Client struct {
 	CurrentFileIsClosed    bool
 	LastFolder             string
 	activeReceive          atomic.Pointer[activeReceiveFile]
+	currentReceiveBitmap   *chunkBitmap
 
 	TotalSent              int64
 	TotalChunksTransferred int
@@ -265,6 +267,7 @@ type Client struct {
 	peerChunkedFileInfo         bool
 	peerStagedTransport         bool
 	peerImplicitDirectReady     bool
+	chunkResume                 chunkResumeState
 	incomingFileManifest        *incomingFileManifest
 	direct                      directClientState
 	transportSelectionReceived  bool
@@ -447,6 +450,22 @@ func newClient(ops Options, transport directDataTransport) (c *Client, err error
 	c.Options.Transport, err = ParseTransportMode(string(c.Options.Transport))
 	if err != nil {
 		return nil, err
+	}
+	if c.Options.RelayOnly {
+		if c.Options.OnlyLocal {
+			return nil, errors.New("--relay-only cannot be combined with --local")
+		}
+		if c.Options.RelayAddress == "" && c.Options.RelayAddress6 == "" {
+			return nil, errors.New("--relay-only requires a configured --relay or --relay6")
+		}
+		if c.Options.Transport == TransportDirect {
+			return nil, errors.New("--relay-only cannot be combined with --transport direct")
+		}
+		c.Options.DisableLocal = true
+		c.Options.QUICStun = ""
+		if c.Options.IsSender {
+			c.Options.Transport = TransportRelay
+		}
 	}
 	c.Options.Transport, _ = resolveTransportMode(c.Options.Transport, c.dataTransport().Available())
 	if !c.Options.IsSender && c.Options.Transport != TransportAuto {
@@ -805,6 +824,8 @@ func (c *Client) resetForReconnectAttempt(attempt int) error {
 	c.peerChunkedFileInfo = false
 	c.peerStagedTransport = false
 	c.peerImplicitDirectReady = false
+	c.chunkResume.resetAttempt()
+	c.currentReceiveBitmap = nil
 	c.retainCompletedReceiveIdentities()
 	c.bundles = bundleClientState{}
 	c.receiveChoices = nil
@@ -2584,6 +2605,7 @@ func (c *Client) processSenderInfo(senderInfo SenderInfo) (done bool, err error)
 	}
 	c.Options.NoCompress = senderInfo.NoCompress
 	c.peerPerFileCompression = supportsFeature(senderInfo.Features, perFileCompressionFeature)
+	c.chunkResume.setPeerCRC32C(supportsFeature(senderInfo.Features, chunkCRC32CFeature))
 	c.evaluateSenderP2PSingleEncryptOffer(senderInfo)
 	c.recordPeerDirectCandidates(senderInfo.DirectCandidates)
 	c.Options.HashAlgorithm, err = receiveHashAlgorithm(senderInfo.HashAlgorithm, c.peerProgressiveHash)
@@ -3171,6 +3193,10 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
 		err = c.processExactHashRequest(m)
 	case message.TypeExactHashResult:
 		err = c.processExactHashResult(m)
+	case typeChunkChecksumRequest:
+		err = c.processChunkChecksumRequest(m)
+	case typeChunkChecksumResponse:
+		err = c.processChunkChecksumResponse(m)
 	case message.TypeRelayStandby:
 		err = c.processRelayStandby(attempt)
 	case message.TypeRelayRamp:
@@ -3187,6 +3213,7 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
 		}
 		c.peerReconnectVersion = remoteFile.ReconnectVersion
 		c.peerPerFileCompression = supportsFeature(remoteFile.Features, perFileCompressionFeature)
+		c.chunkResume.setPeerCRC32C(supportsFeature(remoteFile.Features, chunkCRC32CFeature))
 		c.activateSenderP2PSingleEncrypt(remoteFile)
 		c.recordPeerDirectCandidates(remoteFile.DirectCandidates)
 		if c.peerInlineMetadata {
@@ -3280,6 +3307,9 @@ func (c *Client) updateIfSenderChannelSecured() (err error) {
 			c.nextReconnectRoom = nextReconnectRoom
 		}
 		senderFeatures := c.senderManifestFeatures()
+		if c.chunkCRC32CAdvertised() {
+			senderFeatures = append(senderFeatures, chunkCRC32CFeature)
+		}
 		p2pBinding, ok := c.senderP2PSingleEncryptOffer()
 		if ok {
 			senderFeatures = append(senderFeatures, p2pSingleEncryptFeature)
@@ -3347,17 +3377,35 @@ func (c *Client) recipientInitializeFile() (err error) {
 		os.O_RDWR, 0o666)
 	var truncate bool // default false
 	c.CurrentFileChunkRanges = []int64{}
+	chunkSize := int64(models.STREAM_BUFFER_SIZE / 2)
+	fileInfo := c.FilesToTransfer[c.FilesToTransferCurrentNum]
+	resumeKey := makeChunkResumeKey(pathToFile, fileInfo)
+	var bitmap *chunkBitmap
 	if errOpen == nil {
 		stat, _ := c.CurrentFile.Stat()
-		truncate = stat.Size() != c.FilesToTransfer[c.FilesToTransferCurrentNum].Size
+		truncate = stat.Size() != fileInfo.Size
 		if !truncate {
-			// recipient requests the file and chunks (if empty, then should receive all chunks)
-			// TODO: determine the missing chunks
-			c.CurrentFileChunkRanges = utils.MissingChunks(
-				pathToFile,
-				c.FilesToTransfer[c.FilesToTransferCurrentNum].Size,
-				models.STREAM_BUFFER_SIZE/2,
-			)
+			if existing := c.chunkResume.getBitmap(resumeKey); existing != nil && existing.fileSize == fileInfo.Size && existing.chunkSize == chunkSize {
+				missingRanges, missingCount := existing.MissingRanges()
+				if missingCount == 0 {
+					bitmap = newChunkBitmap(fileInfo.Size, chunkSize)
+					c.chunkResume.setBitmap(resumeKey, bitmap)
+					c.CurrentFileChunkRanges = []int64{}
+				} else {
+					bitmap = existing
+					c.CurrentFileChunkRanges = missingRanges
+				}
+			} else {
+				// Legacy fallback: determine missing chunks by zero-block scan.
+				c.CurrentFileChunkRanges = utils.MissingChunks(
+					pathToFile,
+					fileInfo.Size,
+					models.STREAM_BUFFER_SIZE/2,
+				)
+				bitmap = newChunkBitmap(fileInfo.Size, chunkSize)
+				bitmap.MarkAllExceptRanges(c.CurrentFileChunkRanges)
+				c.chunkResume.setBitmap(resumeKey, bitmap)
+			}
 		}
 	} else {
 		c.CurrentFile, errOpen = root.OpenFile(pathToFile, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o666)
@@ -3366,20 +3414,23 @@ func (c *Client) recipientInitializeFile() (err error) {
 			log.Error(errOpen)
 			return errOpen
 		}
-		errChmod := c.CurrentFile.Chmod(c.FilesToTransfer[c.FilesToTransferCurrentNum].Mode.Perm())
+		errChmod := c.CurrentFile.Chmod(fileInfo.Mode.Perm())
 		if errChmod != nil {
 			log.Error(errChmod)
 		}
 		truncate = true
 	}
 	if truncate {
-		err := c.CurrentFile.Truncate(c.FilesToTransfer[c.FilesToTransferCurrentNum].Size)
+		err := c.CurrentFile.Truncate(fileInfo.Size)
 		if err != nil {
 			err = fmt.Errorf("could not truncate %s: %w", pathToFile, err)
 			log.Error(err)
 			return err
 		}
+		bitmap = newChunkBitmap(fileInfo.Size, chunkSize)
+		c.chunkResume.setBitmap(resumeKey, bitmap)
 	}
+	c.currentReceiveBitmap = bitmap
 	c.markFileWrittenByReceiver(c.FilesToTransferCurrentNum)
 	return
 }
@@ -3406,6 +3457,11 @@ func (c *Client) recipientGetFileReady(finished bool) (err error) {
 		c.TotalSent = 0
 		c.TotalChunksTransferred = 0
 		c.CurrentFileIsClosed = false
+		c.CurrentFileChunkCount = utils.ChunkRangesCount(
+			c.CurrentFileChunkRanges,
+			c.FilesToTransfer[c.FilesToTransferCurrentNum].Size,
+			models.STREAM_BUFFER_SIZE/2,
+		)
 		c.setActiveReceiveFile(c.CurrentFile, c.FilesToTransfer[c.FilesToTransferCurrentNum].Size, c.CurrentFileChunkCount)
 	}
 	c.receiveMutex.Unlock()
@@ -3418,6 +3474,9 @@ func (c *Client) recipientGetFileReady(finished bool) (err error) {
 		externalIP = c.advertisedExternalIP()
 	}
 	recvFeatures, p2pBinding := c.activateReceiverP2PSingleEncrypt()
+	if c.chunkResume.hasPeerCRC32C() {
+		recvFeatures = append(recvFeatures, chunkCRC32CFeature)
+	}
 	bRequest, _ := json.Marshal(RemoteFileRequest{
 		CurrentFileChunkRanges:    c.CurrentFileChunkRanges,
 		FilesToTransferCurrentNum: c.FilesToTransferCurrentNum,
@@ -3428,11 +3487,6 @@ func (c *Client) recipientGetFileReady(finished bool) (err error) {
 		P2PChannelBinding:         p2pBinding,
 		DirectCandidates:          c.gatherDirectCandidates(),
 	})
-	c.CurrentFileChunkCount = utils.ChunkRangesCount(
-		c.CurrentFileChunkRanges,
-		c.FilesToTransfer[c.FilesToTransferCurrentNum].Size,
-		models.STREAM_BUFFER_SIZE/2,
-	)
 
 	if !finished {
 		// setup the progressbar
@@ -3613,6 +3667,15 @@ func (c *Client) updateIfRecipientHasFileInfo() (err error) {
 			c.numberOfTransferredFiles++
 			continue
 		}
+		if !decision.fresh {
+			pending, err := c.prepareChunkResume(i, file)
+			if err != nil {
+				return err
+			}
+			if pending {
+				return nil
+			}
+		}
 		c.FilesToTransferCurrentNum = i
 		c.numberOfTransferredFiles++
 		folder, _ := filepath.Split(file.FolderRemote)
@@ -3727,6 +3790,7 @@ type activeReceiveFile struct {
 	file       *os.File
 	fileSize   int64
 	chunkCount int64
+	bitmap     *chunkBitmap
 	closed     atomic.Bool
 	bytes      atomic.Int64
 	chunks     atomic.Int64
@@ -3741,6 +3805,7 @@ func (c *Client) setActiveReceiveFile(file *os.File, fileSize int64, chunkCount 
 		file:       file,
 		fileSize:   fileSize,
 		chunkCount: int64(chunkCount),
+		bitmap:     c.currentReceiveBitmap,
 	})
 }
 
@@ -3912,6 +3977,9 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 			if err != nil {
 				attempt.report(err)
 				return
+			}
+			if activeState.bitmap != nil {
+				activeState.bitmap.MarkOffset(positionInt64, len(chunkPayload))
 			}
 			benchmetrics.Global.RawFileRxBytes.Add(uint64(chunkLen))
 

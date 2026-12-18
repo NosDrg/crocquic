@@ -78,6 +78,7 @@ func (c *Client) preflightReceiveFile(index int) (receiveDecision, error) {
 			c.FilesHasFinished = make(map[int]struct{})
 		}
 		c.FilesHasFinished[index] = struct{}{}
+		c.clearFileChunkBitmap(file)
 		if !retained && !c.receiverWroteFile(index) {
 			c.numberOfUnchangedFiles++
 		}
